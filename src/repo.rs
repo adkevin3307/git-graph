@@ -77,11 +77,13 @@ pub struct DiffLine {
     pub text: String,
 }
 
+#[derive(Clone)]
 pub struct BranchEntry {
     pub label: RefLabel,
     pub target: Oid,
 }
 
+#[derive(Default)]
 pub struct Snapshot {
     pub workdir: String,
     pub head_name: String,
@@ -850,6 +852,20 @@ fn checked_out_elsewhere(repo: &Repository, refname: &str) -> Result<Option<Stri
         }
     }
     Ok(None)
+}
+
+/// Building test repositories.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{BranchEntry, Snapshot};
+
+    /// A snapshot with just these refs in the picker.
+    pub fn with_branches(branches: Vec<BranchEntry>) -> Snapshot {
+        Snapshot {
+            branches,
+            ..Default::default()
+        }
+    }
 }
 
 #[cfg(test)]

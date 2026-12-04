@@ -1071,12 +1071,14 @@ pub fn find_matches(snap: &Snapshot, search: &Matcher) -> Vec<usize> {
         .collect()
 }
 
+/// The picker's refs whose name matches `filter`, a pattern like the search's (regex,
+/// smart case, an invalid one matched literally); all of them when it is empty.
 pub fn branch_matches(snap: &Snapshot, filter: &str) -> Vec<usize> {
-    let f = filter.to_lowercase();
+    let matcher = Matcher::new(filter, false);
     snap.branches
         .iter()
         .enumerate()
-        .filter(|(_, b)| b.label.name.to_lowercase().contains(&f))
+        .filter(|(_, b)| matcher.as_ref().is_none_or(|m| m.is_match(&b.label.name)))
         .map(|(i, _)| i)
         .collect()
 }
@@ -1087,4 +1089,46 @@ fn inside(r: Rect, x: u16, y: u16, border: u16) -> bool {
         && x + border < r.x + r.width
         && y >= r.y + border
         && y + border < r.y + r.height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo::testing::with_branches;
+    use crate::repo::{BranchEntry, RefLabel};
+
+    #[test]
+    fn picker_filters_with_a_regex() {
+        let entry = |name: &str| BranchEntry {
+            label: RefLabel {
+                name: name.into(),
+                kind: RefKind::Local,
+            },
+            target: Oid::ZERO_SHA1,
+        };
+        let snap = with_branches(
+            [
+                "main",
+                "origin/main",
+                "release/1.0",
+                "v1.2.3",
+                "feature/c++",
+            ]
+            .map(entry)
+            .to_vec(),
+        );
+        let names = |filter: &str| -> Vec<&str> {
+            branch_matches(&snap, filter)
+                .into_iter()
+                .map(|i| snap.branches[i].label.name.as_str())
+                .collect()
+        };
+        assert_eq!(names("").len(), 5);
+        assert_eq!(names("^origin/"), ["origin/main"]);
+        assert_eq!(names("main$"), ["main", "origin/main"]);
+        assert_eq!(names(r"^v\d"), ["v1.2.3"]);
+        // Smart case, and an invalid regex is matched literally
+        assert_eq!(names("MAIN"), Vec::<&str>::new());
+        assert_eq!(names("c++"), ["feature/c++"]);
+    }
 }

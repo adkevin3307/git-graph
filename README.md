@@ -59,7 +59,8 @@ graph that you can browse, search and diff from the keyboard.
   hide the highlights. See [Shared search](#shared-search).
 - **Stashes** appear as `stash@{n}` commits hanging off the commit they were
   made on, with their changed files and diff (hide them with `--no-stash`).
-- **Branch, tag & stash picker** with type-to-filter.
+- **Branch, tag & stash picker** that filters with a regex (smart case), like
+  the search.
 - **Walk the history**: first parent, merged parent (repeat `m` to cycle the
   parents of an octopus merge), child, HEAD.
 - **Safe checkout** of the branch at a commit (or a detached HEAD), with
@@ -186,7 +187,7 @@ diff follows the file), and scroll the commit details and the diff.
 | `H` | Jump to HEAD |
 | `p`/`c` | First parent / child |
 | `m` | Merged parent (repeat to cycle through every parent of an octopus merge) |
-| `b` | Branch, tag & stash picker (type to filter, `enter` to jump) |
+| `b` | Branch, tag & stash picker (regex, smart case; `enter` to jump) |
 | `D` | Diff of the whole commit |
 | `o` | Checkout the branch at the commit, or detach HEAD there (asks first; not for stashes) |
 | `y` | Copy the commit hash (OSC 52) |

@@ -622,7 +622,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("H", "jump to HEAD"),
         ("p/c", "first parent / child"),
         ("m", "merged parent (repeat to cycle)"),
-        ("b", "branch, tag & stash picker"),
+        ("b", "branch, tag & stash picker (regex, smart case)"),
         ("D", "diff of the whole commit"),
         ("o", "checkout the branch at the commit (or detach)"),
         ("y", "copy the commit hash"),
@@ -764,6 +764,7 @@ fn draw_branches(f: &mut Frame, app: &App, selected: usize) {
         height,
         ..input
     };
+    let search = Matcher::new(filter, false);
     let items: Vec<ListItem> = idx
         .iter()
         .map(|&i| {
@@ -779,13 +780,12 @@ fn draw_branches(f: &mut Frame, app: &App, selected: usize) {
                 b.label.kind,
                 app.snap.label_color(&b.label).unwrap_or(lane_color),
             );
-            ListItem::new(Line::from(vec![
-                Span::styled(t, s),
-                Span::styled(
-                    format!("  {}", &b.target.to_string()[..8]),
-                    Style::new().fg(DIM),
-                ),
-            ]))
+            let mut spans = label_spans(&t, &b.label.name, s, search.as_ref());
+            spans.push(Span::styled(
+                format!("  {}", &b.target.to_string()[..8]),
+                Style::new().fg(DIM),
+            ));
+            ListItem::new(Line::from(spans))
         })
         .collect();
     let list = List::new(items)
@@ -912,6 +912,25 @@ fn draw_input(
         f.render_widget(Line::from(info).right_aligned(), info_area);
     }
     Some(area)
+}
+
+/// A ref label from `ref_style` as spans, with the matches of `search` in its `name`
+/// highlighted. The name ends the label, just before its closing `]` or `>`.
+fn label_spans(
+    label: &str,
+    name: &str,
+    style: Style,
+    search: Option<&Matcher>,
+) -> Vec<Span<'static>> {
+    let end = label.len().saturating_sub(1);
+    let start = end.saturating_sub(name.len());
+    if label.get(start..end) != Some(name) {
+        return vec![Span::styled(label.to_string(), style)];
+    }
+    let mut spans = vec![Span::styled(label[..start].to_string(), style)];
+    spans.extend(highlight(name, search, style));
+    spans.push(Span::styled(label[end..].to_string(), style));
+    spans
 }
 
 /// Split `text` into spans, emphasizing the matches of `search`.
@@ -1054,6 +1073,41 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn picker_highlights_matches_in_the_name_only() {
+        let style = Style::new().fg(Color::Blue);
+        // The text as shown: runs of highlighted and plain text
+        let spans = |label: &str, name: &str, pattern: &str| -> Vec<(String, bool)> {
+            let search = Matcher::new(pattern, false);
+            let mut runs: Vec<(String, bool)> = Vec::new();
+            for s in label_spans(label, name, style, search.as_ref()) {
+                let lit = s.style.bg == Some(Color::Yellow);
+                match runs.last_mut() {
+                    Some((text, l)) if *l == lit => text.push_str(&s.content),
+                    _ => runs.push((s.content.to_string(), lit)),
+                }
+            }
+            runs
+        };
+        assert_eq!(
+            spans("[HEAD → main]", "main", "a"),
+            [
+                ("[HEAD → m".to_string(), false),
+                ("a".to_string(), true),
+                ("in]".to_string(), false),
+            ]
+        );
+        // Anchored to the name, not to the label around it
+        assert_eq!(
+            spans("<v1.0>", "v1.0", "^v1"),
+            [
+                ("<".to_string(), false),
+                ("v1".to_string(), true),
+                (".0>".to_string(), false),
+            ]
+        );
+    }
 
     #[test]
     fn popup_over_cjk_keeps_its_left_border() {
