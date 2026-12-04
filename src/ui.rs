@@ -39,6 +39,8 @@ const ACCENT: Color = Color::Cyan;
 const DIM: Color = Color::DarkGray;
 const YELLOW: Color = Color::Rgb(204, 178, 85);
 const RED: Color = Color::Rgb(217, 106, 106);
+/// Active filters, as in track's and monitor's panel titles.
+const MAGENTA: Color = Color::Rgb(200, 115, 200);
 
 fn color(i: usize) -> Color {
     PALETTE[i % PALETTE.len()]
@@ -87,6 +89,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::Branches { selected } => draw_branches(f, app, *selected),
         Mode::Search => draw_search(f, app),
+        Mode::Filter => draw_filter(f, app),
         _ => {}
     }
 }
@@ -117,28 +120,48 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn panel(title: &str, focused: bool) -> Block<'_> {
+    panel_line(vec![panel_name(title, focused), Span::raw(" ")], focused)
+}
+
+/// A panel's name at the start of its title, cyan when it has focus.
+fn panel_name(name: &str, focused: bool) -> Span<'static> {
+    let style = if focused {
+        Style::new().fg(ACCENT)
+    } else {
+        Style::new()
+    };
+    Span::styled(format!(" {name}"), style)
+}
+
+/// A panel whose title is made of `spans`.
+fn panel_line<'a>(spans: Vec<Span<'a>>, focused: bool) -> Block<'a> {
     Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(if focused { ACCENT } else { DIM }))
-        .title(Span::styled(
-            format!(" {title} "),
-            if focused {
-                Style::new().fg(ACCENT)
-            } else {
-                Style::new()
-            },
-        ))
+        .title(Line::from(spans))
 }
 
 fn draw_graph(f: &mut Frame, app: &mut App, area: Rect) {
-    let mut block = panel("Commits", app.focus == Focus::Graph);
+    // One title, like track's "Log  filter: …": the name, then the file filters
+    let focused = app.focus == Focus::Graph;
+    let mut title = vec![panel_name("Commits", focused)];
+    title.extend(filter_title(app));
+    title.push(Span::raw(" "));
+    let mut block = panel_line(title, focused);
     if let Some(title) = search_title(app) {
         block = block.title(title);
     }
     let inner = block.inner(area);
     f.render_widget(block, area);
     app.page = inner.height.max(1) as usize;
+    if app.snap.commits.is_empty() && !app.filters.is_empty() && !app.filter_pending {
+        let msg = "no commit changes a matching file (esc removes the filter)";
+        f.render_widget(
+            Paragraph::new(Line::styled(msg, Style::new().fg(DIM)).centered()),
+            inner,
+        );
+    }
     // Re-clamp in case the viewport changed size.
     if let Some(&sel_row) = app.snap.commit_row.get(app.selected)
         && sel_row >= app.offset + app.page
@@ -330,16 +353,22 @@ fn draw_side(f: &mut Frame, app: &mut App, area: Rect, wide: bool) {
             )),
         ]));
     }
-    if !c.parents.is_empty() {
+    // The commit's own parents: a filtered graph links it to the nearest ones shown, and
+    // the hidden ones are dimmed like those not loaded
+    let parents: &[git2::Oid] = match &app.detail {
+        Some(d) if d.id == c.id => &d.parents,
+        _ => &c.parents,
+    };
+    if !parents.is_empty() {
         let mut spans = vec![Span::styled(
-            if c.parents.len() > 1 {
+            if parents.len() > 1 {
                 "parents   "
             } else {
                 "parent    "
             },
             Style::new().fg(DIM),
         )];
-        for p in &c.parents {
+        for p in parents {
             let s = p.to_string();
             let loaded = app.snap.index.contains_key(p);
             spans.push(Span::styled(
@@ -550,6 +579,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("g/G", "top/bottom"),
                     ("/", "search"),
                     ("n/N", "next/prev"),
+                    ("&", "filter"),
                     ("←/→", "panes"),
                     ("esc", "back"),
                     ("?", "help"),
@@ -571,6 +601,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("g/G", "top/bottom"),
                     ("/", "search"),
                     ("n/N", "next/prev"),
+                    ("&", "filter"),
                     ("←/→", "panes"),
                     ("enter", "open"),
                     ("b", "branches"),
@@ -611,13 +642,22 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
             "previous / next pane: commits, commit, files, diff",
         ),
         ("enter", "open: the files, then a file's diff"),
-        ("Search", ""),
+        ("Search & filter", ""),
         (
             "/",
             "search (regex, smart case; message, author, hash, refs)",
         ),
         ("n/N", "next / previous match"),
-        ("esc", "hide search highlights, then back to the commits"),
+        ("&", "filter: only commits that change a matching file"),
+        (
+            "& !pattern",
+            "filter: hide commits that change only matching files",
+        ),
+        ("& enter (empty)", "remove all filters"),
+        (
+            "esc",
+            "hide highlights, back to commits, remove the last filter",
+        ),
         ("Commits", ""),
         ("H", "jump to HEAD"),
         ("p/c", "first parent / child"),
@@ -765,15 +805,16 @@ fn draw_branches(f: &mut Frame, app: &App, selected: usize) {
         ..input
     };
     let search = Matcher::new(filter, false);
+    // Colors from the whole history: the file filter may hide a ref's commit
+    let full = app.full();
     let items: Vec<ListItem> = idx
         .iter()
         .map(|&i| {
             let b = &app.snap.branches[i];
-            let lane_color = app
-                .snap
+            let lane_color = full
                 .index
                 .get(&b.target)
-                .map(|&i| app.snap.commits[i].color)
+                .map(|&i| full.commits[i].color)
                 .unwrap_or(0);
             let (t, s) = ref_style(
                 &b.label.name,
@@ -819,6 +860,62 @@ fn draw_search(f: &mut Frame, app: &App) {
         info,
         &[("enter", "search"), ("↑/↓", "history"), ("esc", "cancel")],
     );
+}
+
+/// The file filter box: the shared input box, showing how far the scan of changed
+/// files has got.
+fn draw_filter(f: &mut Frame, app: &App) {
+    let (done, total) = app.scan_progress();
+    let info = (done < total).then(|| {
+        Span::styled(
+            format!("scanning {}%", percent(done, total)),
+            Style::new().fg(DIM),
+        )
+    });
+    draw_input(
+        f,
+        "Filter by file",
+        "\u{f0b0}",
+        app.editor.text(),
+        app.editor.cursor(),
+        info,
+        &[
+            ("enter", "add"),
+            ("!pat", "exclude"),
+            ("empty", "clear all"),
+            ("esc", "cancel"),
+        ],
+    );
+}
+
+/// The file filters and how many commits they leave, for the Commits title (like
+/// track's filters in its Log title).
+fn filter_title(app: &App) -> Vec<Span<'static>> {
+    if app.filters.is_empty() {
+        return Vec::new();
+    }
+    let labels: Vec<String> = app.filters.iter().map(Matcher::label).collect();
+    let count = if app.filter_pending {
+        let (done, total) = app.scan_progress();
+        format!("scanning files {}%", percent(done, total))
+    } else {
+        format!(
+            "{} of {} commits",
+            app.snap.commits.len(),
+            app.full().commits.len()
+        )
+    };
+    vec![
+        Span::styled(
+            format!("  files: {}", labels.join(" & ")),
+            Style::new().fg(MAGENTA),
+        ),
+        Span::styled(format!("  {count}"), Style::new().fg(DIM)),
+    ]
+}
+
+fn percent(done: usize, total: usize) -> usize {
+    (done * 100).checked_div(total).unwrap_or(100)
 }
 
 /// The search and the current match for the Commits title; dimmed while the

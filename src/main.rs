@@ -1,4 +1,5 @@
 mod app;
+mod filter;
 mod graph;
 mod input;
 mod matcher;
@@ -19,6 +20,10 @@ use ratatui::backend::Backend;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use signals::Signals;
+
+/// How long one frame may spend scanning changed files for the file filter (like
+/// track's input budget), so keys keep working during a long scan.
+const SCAN_SLICE: Duration = Duration::from_millis(15);
 
 #[derive(Parser)]
 #[command(
@@ -139,8 +144,11 @@ fn run(
         if std::mem::take(&mut app.redraw) {
             refresh_screen(terminal)?;
         }
+        let busy = app.work(SCAN_SLICE);
         terminal.draw(|f| ui::draw(f, app))?;
-        if !event::poll(Duration::from_millis(250))? {
+        // While scanning, only look for keys before the next slice
+        let wait = if busy { 1 } else { 250 };
+        if !event::poll(Duration::from_millis(wait))? {
             continue;
         }
         // Handle every queued event before the next draw, like track and monitor

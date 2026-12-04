@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use git2::{Oid, Repository};
 use ratatui::crossterm::event::{
@@ -5,6 +7,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 
+use crate::filter::PathIndex;
 use crate::input::{LineEditor, push_history};
 use crate::matcher::Matcher;
 use crate::repo::{self, CommitDetail, DiffLine, LoadOptions, RefKind, Snapshot};
@@ -27,6 +30,8 @@ pub enum Mode {
     Normal,
     /// The search box is open; what is typed is in `App::editor`.
     Search,
+    /// The file filter box (`&`) is open; what is typed is in `App::editor`.
+    Filter,
     /// Branch picker; the filter is typed into `App::editor`.
     Branches {
         selected: usize,
@@ -77,6 +82,22 @@ pub struct App {
     search_history: Vec<String>,
     /// State when the search box opened, restored on cancel.
     search_origin: Option<SearchOrigin>,
+    /// File filters (`&`): only commits that change a file passing all of them are
+    /// shown (see `filter`).
+    pub filters: Vec<Matcher>,
+    filter_history: Vec<String>,
+    /// The filters changed: show their history once every commit is scanned.
+    pub filter_pending: bool,
+    /// Changed paths of the commits scanned so far. A commit never changes, so a
+    /// reload keeps them.
+    paths: PathIndex,
+    /// The next commit of the whole history to scan.
+    scan_next: usize,
+    /// The whole history while filters hide part of it (`snap` is then what they show).
+    unfiltered: Option<Snapshot>,
+    /// For each commit of `unfiltered`: the nearest commit shown at or below it on its
+    /// first-parent line, as an index into `snap`.
+    nearest: Vec<Option<usize>>,
     pub status: String,
     pub quit: bool,
     /// Height of the graph list in rows, updated on draw.
@@ -127,6 +148,13 @@ impl App {
             editor: LineEditor::default(),
             search_history: Vec::new(),
             search_origin: None,
+            filters: Vec::new(),
+            filter_history: Vec::new(),
+            filter_pending: false,
+            paths: PathIndex::default(),
+            scan_next: 0,
+            unfiltered: None,
+            nearest: Vec::new(),
             status: String::new(),
             quit: false,
             page: 20,
@@ -167,7 +195,10 @@ impl App {
         let current = self.snap.commits.get(self.selected).map(|c| c.id);
         match repo::load(&self.repo, &self.opts) {
             Ok(s) => {
+                self.unfiltered = None;
+                self.nearest.clear();
                 self.snap = s;
+                self.scan_next = 0;
                 let found = current.and_then(|id| self.snap.index.get(&id).copied());
                 if found.is_none() {
                     // The selected commit is gone (amend, rebase, deleted branch): its
@@ -181,6 +212,15 @@ impl App {
                 self.select(i);
                 self.recompute_matches();
                 self.status = "Refreshed".into();
+                if !self.filters.is_empty() {
+                    // Only new commits need scanning (usually none or a few): filter
+                    // again now if that is quick, otherwise once the scan is done
+                    self.filter_pending = true;
+                    self.scan(Duration::from_millis(100));
+                    if self.scan_done() {
+                        self.apply_filters();
+                    }
+                }
             }
             Err(e) => self.status = format!("Refresh failed: {e:#}"),
         }
@@ -221,16 +261,132 @@ impl App {
             .and_then(|c| repo::detail(&self.repo, c.id).ok());
     }
 
-    fn select_id(&mut self, id: Oid) -> bool {
-        match self.snap.index.get(&id).copied() {
-            Some(i) => {
-                self.select(i);
-                true
+    /// Selects commit `id`; `what` names it in messages. When the file filter hides it,
+    /// the nearest commit shown below it is selected instead, and the result is false.
+    fn select_id(&mut self, id: Oid, what: &str) -> bool {
+        if let Some(&i) = self.snap.index.get(&id) {
+            self.select(i);
+            return true;
+        }
+        if self.full().index.contains_key(&id) {
+            match self.locate(id) {
+                Some(i) => {
+                    self.select(i);
+                    self.status = format!(
+                        "{what} is hidden by the filter; showing the nearest commit below it"
+                    );
+                }
+                None => self.status = format!("{what} is hidden by the filter"),
             }
-            None => {
-                self.status = format!("{} is not loaded (try a larger -n)", &id.to_string()[..8]);
-                false
+            return false;
+        }
+        self.status = format!("{} is not loaded (try a larger -n)", &id.to_string()[..8]);
+        false
+    }
+
+    /// Index in `snap` of commit `id`, or of the nearest commit shown below it when the
+    /// file filter hides it.
+    fn locate(&self, id: Oid) -> Option<usize> {
+        if let Some(&i) = self.snap.index.get(&id) {
+            return Some(i);
+        }
+        let full = self.unfiltered.as_ref()?;
+        self.nearest.get(*full.index.get(&id)?).copied().flatten()
+    }
+
+    /// The whole loaded history, whatever the file filter shows of it.
+    pub fn full(&self) -> &Snapshot {
+        self.unfiltered.as_ref().unwrap_or(&self.snap)
+    }
+
+    /// How many of the loaded commits have had their changed files scanned, of how many.
+    pub fn scan_progress(&self) -> (usize, usize) {
+        let total = self.full().commits.len();
+        (self.scan_next.min(total), total)
+    }
+
+    fn scan_done(&self) -> bool {
+        self.scan_next >= self.full().commits.len()
+    }
+
+    /// Work between frames, done in slices so keys keep working: while the filter box
+    /// is open or filters are set, scans the commits' changed files for at most
+    /// `budget`, and once all are scanned shows what the filters leave. Returns whether
+    /// there is more to do.
+    pub fn work(&mut self, budget: Duration) -> bool {
+        let wanted = matches!(self.mode, Mode::Filter) || !self.filters.is_empty();
+        if wanted && !self.scan_done() {
+            self.scan(budget);
+        }
+        // Not while another box is open: it holds positions in the current history
+        if self.filter_pending
+            && self.scan_done()
+            && matches!(self.mode, Mode::Normal | Mode::Help { .. })
+        {
+            self.apply_filters();
+        }
+        wanted && !self.scan_done()
+    }
+
+    /// Scans the changed files of the next commits for at most `budget`.
+    fn scan(&mut self, budget: Duration) {
+        let start = Instant::now();
+        let full = self.unfiltered.as_ref().unwrap_or(&self.snap);
+        while let Some(c) = full.commits.get(self.scan_next) {
+            if !self.paths.contains(&c.id) {
+                // A commit that can't be read changes nothing the filter can see
+                let paths = repo::changed_paths(&self.repo, c.id).unwrap_or_default();
+                self.paths.insert(c.id, paths);
             }
+            self.scan_next += 1;
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+    }
+
+    /// Shows the commits the file filters leave (all of them without filters), keeping
+    /// the selected commit, or else the nearest one shown below it.
+    fn apply_filters(&mut self) {
+        self.filter_pending = false;
+        let current = self.snap.commits.get(self.selected).map(|c| c.id);
+        let full = match self.unfiltered.take() {
+            Some(full) => full,
+            None => std::mem::take(&mut self.snap),
+        };
+        if self.filters.is_empty() {
+            self.snap = full;
+            self.nearest.clear();
+        } else {
+            let keep = self
+                .paths
+                .keep(full.commits.iter().map(|c| c.id), &self.filters);
+            let (view, nearest) = full.filtered(&keep);
+            self.snap = view;
+            self.nearest = nearest;
+            self.unfiltered = Some(full);
+        }
+        let target = current.and_then(|id| self.locate(id));
+        if target.and_then(|i| self.snap.commits.get(i)).map(|c| c.id) != current {
+            // Another commit: its details, diff and merge cycle start over
+            self.detail = None;
+            if self.diff.take().is_some() {
+                self.diff_maximized = false;
+                self.focus = Focus::Graph;
+            }
+            self.merge_cycle = None;
+        }
+        self.selected = target.unwrap_or(0);
+        self.select(self.selected);
+        self.recompute_matches();
+    }
+
+    /// Shows the history for the changed filters: now when no scan is needed, otherwise
+    /// once it is done.
+    fn filters_changed(&mut self) {
+        self.filter_pending = true;
+        if self.filters.is_empty() || self.scan_done() {
+            self.apply_filters();
         }
     }
 
@@ -486,6 +642,7 @@ impl App {
                 _ => self.mode = Mode::Normal,
             },
             Mode::Search => self.key_search(key),
+            Mode::Filter => self.key_filter(key),
             Mode::Branches { .. } => self.key_branches(key),
             Mode::Confirm { .. } => {
                 let Mode::Confirm { action, .. } = std::mem::replace(&mut self.mode, Mode::Normal)
@@ -550,11 +707,18 @@ impl App {
                     }
                 }
             },
-            // Esc first hides the search highlights (n / N show them again).
+            // Esc first hides the search highlights (n / N show them again), then goes
+            // back to the commits, then removes the newest file filter.
             KeyCode::Esc if self.search.is_some() && !self.search_hidden => {
                 self.search_hidden = true
             }
-            KeyCode::Esc => self.focus = Focus::Graph,
+            KeyCode::Esc if self.focus != Focus::Graph => self.focus = Focus::Graph,
+            KeyCode::Esc => {
+                if let Some(removed) = self.filters.pop() {
+                    self.filters_changed();
+                    self.status = format!("Filter removed: {}", removed.label());
+                }
+            }
             KeyCode::Char('D') => {
                 self.open_diff(None);
                 if self.diff.is_some() {
@@ -575,13 +739,18 @@ impl App {
             }
             KeyCode::Char('n') => self.next_match(true, false),
             KeyCode::Char('N') => self.next_match(false, false),
+            // The file filter box; changed files are scanned while it is open
+            KeyCode::Char('&') => {
+                self.editor.clear();
+                self.mode = Mode::Filter;
+            }
             KeyCode::Char('b') => {
                 self.editor.clear();
                 self.mode = Mode::Branches { selected: 0 }
             }
             KeyCode::Char('H') => {
                 if let Some(h) = self.snap.head
-                    && self.select_id(h)
+                    && self.select_id(h, "HEAD")
                 {
                     self.status = format!("HEAD → {}", self.snap.head_name);
                 }
@@ -774,7 +943,7 @@ impl App {
             return;
         };
         let total = parents.len() - 1;
-        let jumped = self.select_id(target);
+        let jumped = self.select_id(target, "The merged parent");
         let landed = self.snap.commits[self.selected].id;
         self.merge_cycle = Some((merge, idx, landed));
         if jumped {
@@ -793,7 +962,7 @@ impl App {
         };
         match c.parents.get(n).copied() {
             Some(p) => {
-                self.select_id(p);
+                self.select_id(p, "The parent");
             }
             None => {
                 self.status = if n == 0 {
@@ -902,6 +1071,48 @@ impl App {
         }
     }
 
+    /// Keys in the file filter box: edited like the search box, enter adds the filter
+    /// (like track's `&`), and an empty enter removes them all.
+    fn key_filter(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Char('c') if ctrl => self.mode = Mode::Normal,
+            KeyCode::Backspace if self.editor.text().is_empty() => self.mode = Mode::Normal,
+            KeyCode::Up => self.editor.history_prev(&self.filter_history),
+            KeyCode::Down => self.editor.history_next(&self.filter_history),
+            KeyCode::Enter => {
+                // Spaces are significant in patterns; an all-blank pattern counts as empty
+                let text = self.editor.text();
+                let query = if text.trim().is_empty() {
+                    String::new()
+                } else {
+                    text.to_string()
+                };
+                self.mode = Mode::Normal;
+                match Matcher::new(&query, true) {
+                    Some(filter) => {
+                        push_history(&mut self.filter_history, &query);
+                        self.filters.push(filter);
+                        self.filters_changed();
+                    }
+                    None if query.is_empty() => {
+                        if !self.filters.is_empty() {
+                            self.filters.clear();
+                            self.filters_changed();
+                            self.status = "All filters cleared".into();
+                        }
+                    }
+                    // A lone `!` has nothing to hide
+                    None => self.status = "Empty pattern".into(),
+                }
+            }
+            _ => {
+                edit_input(&mut self.editor, key);
+            }
+        }
+    }
+
     /// Keys in the branch picker: the filter is edited like the search box,
     /// ↑/↓ select, enter jumps, and esc (or ctrl-c) cancels.
     fn key_branches(&mut self, key: KeyEvent) {
@@ -926,7 +1137,7 @@ impl App {
                 });
                 self.mode = Mode::Normal;
                 if let Some((id, name)) = target
-                    && self.select_id(id)
+                    && self.select_id(id, &name)
                 {
                     self.focus = Focus::Graph;
                     self.diff = None;
@@ -1094,8 +1305,110 @@ fn inside(r: Rect, x: u16, y: u16, border: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repo::testing::with_branches;
+    use crate::repo::testing::{flow_repo, with_branches};
     use crate::repo::{BranchEntry, RefLabel};
+
+    fn app(name: &str) -> (std::path::PathBuf, App) {
+        let (dir, repo) = flow_repo(name);
+        let opts = LoadOptions {
+            all: true,
+            limit: 1000,
+            primary: None,
+            compact: true,
+            stash: false,
+        };
+        (dir, App::new(repo, opts).unwrap())
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        text.chars().for_each(|c| press(app, KeyCode::Char(c)));
+    }
+
+    fn add_filter(app: &mut App, pattern: &str) {
+        press(app, KeyCode::Char('&'));
+        type_text(app, pattern);
+        press(app, KeyCode::Enter);
+    }
+
+    fn summaries(app: &App) -> Vec<&str> {
+        app.snap
+            .commits
+            .iter()
+            .map(|c| c.summary.as_str())
+            .collect()
+    }
+
+    fn selected(app: &App) -> &str {
+        &app.snap.commits[app.selected].summary
+    }
+
+    #[test]
+    fn file_filter_scans_then_shows_and_esc_removes_it() {
+        let (dir, mut app) = app("app-filter");
+        assert_eq!(selected(&app), "c4"); // HEAD
+        // The box opens at once; changed files are scanned between frames
+        add_filter(&mut app, "readme");
+        assert!(app.filter_pending);
+        assert_eq!(app.scan_progress(), (0, 8));
+        assert_eq!(app.snap.commits.len(), 8);
+        while app.work(Duration::from_millis(1)) {}
+        assert!(!app.filter_pending);
+        assert_eq!(summaries(&app), ["Merge branch 'feature'", "f2", "c1"]);
+        // The selected commit (c4) is hidden: the nearest one shown below it instead
+        assert_eq!(selected(&app), "Merge branch 'feature'");
+        press(&mut app, KeyCode::Char('H'));
+        assert_eq!(
+            app.status,
+            "HEAD is hidden by the filter; showing the nearest commit below it"
+        );
+        // A hidden branch from the picker (a regex): its nearest commit shown
+        press(&mut app, KeyCode::Char('b'));
+        type_text(&mut app, "^w");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(selected(&app), "c1"); // w1 -> c3 -> c2 -> c1
+        assert!(app.status.starts_with("wip is hidden by the filter"));
+
+        // Once scanned, filters apply at once; they stack, and `!` excludes
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.status, "Filter removed: readme");
+        add_filter(&mut app, "readme|notes");
+        assert_eq!(
+            summaries(&app),
+            ["w1", "Merge branch 'feature'", "f2", "c1"]
+        );
+        add_filter(&mut app, "!notes");
+        assert_eq!(summaries(&app), ["Merge branch 'feature'", "f2", "c1"]);
+
+        // esc: search highlights first, then back to the commits, then the newest filter
+        press(&mut app, KeyCode::Char('/'));
+        // Anchored: "f2" alone also matches inside commit hashes
+        type_text(&mut app, "^f2$");
+        press(&mut app, KeyCode::Enter);
+        app.focus = Focus::Files;
+        press(&mut app, KeyCode::Esc);
+        assert!(app.search_hidden && app.filters.len() == 2);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.focus == Focus::Graph && app.filters.len() == 2);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.status, "Filter removed: !notes");
+        assert_eq!(app.snap.commits.len(), 4);
+        // The search follows what is shown
+        assert_eq!(app.matches, [2]);
+
+        // An empty enter removes them all
+        add_filter(&mut app, "");
+        assert_eq!(app.status, "All filters cleared");
+        assert_eq!(app.snap.commits.len(), 8);
+        // A lone `!` has nothing to hide
+        add_filter(&mut app, "!");
+        assert_eq!(app.status, "Empty pattern");
+        assert!(app.filters.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn picker_filters_with_a_regex() {

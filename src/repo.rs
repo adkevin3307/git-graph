@@ -4,6 +4,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use git2::{BranchType, Delta, DiffFindOptions, DiffOptions, Oid, Repository, Sort};
 
+use crate::filter;
 use crate::graph::{self, BranchSpec, Node, Row};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,6 +56,8 @@ pub struct FileChange {
 #[derive(Clone, Debug)]
 pub struct CommitDetail {
     pub id: Oid,
+    /// The commit's own parents (a filtered history links it to the nearest ones shown).
+    pub parents: Vec<Oid>,
     pub message: String,
     pub committer: String,
     pub commit_time: i64,
@@ -101,6 +104,11 @@ pub struct Snapshot {
     pub index: HashMap<Oid, usize>,
     pub truncated: bool,
     remotes: Vec<String>,
+    /// What laying out a filtered history again needs: branch tips (in git's ref
+    /// order), stash commits, and `--no-compact`.
+    tips: Vec<(String, Oid)>,
+    stashes: Vec<Oid>,
+    compact: bool,
 }
 
 impl Snapshot {
@@ -286,13 +294,60 @@ pub fn load(repo: &Repository, opts: &LoadOptions) -> Result<Snapshot> {
         .map(str::to_string)
         .collect();
     let primary_norm = primary_name.as_deref().map(|p| normalize(p, &remotes));
-    let primary = primary_norm.as_deref();
+    let g = lay_out(
+        &mut commits,
+        &tips,
+        &stashes,
+        None,
+        primary_norm.as_deref(),
+        &remotes,
+        opts.compact,
+    );
 
-    // Branches to trace, as git-igitt does: branch tips, plus branches named
-    // by merge messages (one per merged parent). Colors hash the branch name,
-    // so a branch keeps its color across merges, rebases and restarts.
+    Ok(Snapshot {
+        workdir: repo
+            .workdir()
+            .unwrap_or_else(|| repo.path())
+            .display()
+            .to_string()
+            .trim_end_matches('/')
+            .to_string(),
+        head_name,
+        head,
+        primary: primary_name,
+        commits,
+        rows: g.rows,
+        commit_row: g.commit_row,
+        graph_width: g.width,
+        refs,
+        branches,
+        index,
+        truncated,
+        remotes,
+        tips,
+        stashes,
+        compact: opts.compact,
+    })
+}
+
+/// Traces the branches through `commits` and lays out the graph, setting each commit's
+/// branch and color. Branches are traced as git-igitt does: from branch `tips`, from
+/// the branches merge messages name (one per merged parent), and from `stashes`. Colors
+/// hash the branch name, so a branch keeps its color across merges, rebases and
+/// restarts. `origins[i][k]` is the position among commit i's own parents of the one
+/// its k-th parent came through (in a filtered history), to name merged branches from
+/// merge messages; without it, the k-th itself. `primary` is the normalized trunk name.
+fn lay_out(
+    commits: &mut [CommitInfo],
+    tips: &[(String, Oid)],
+    stashes: &[Oid],
+    origins: Option<&[Vec<usize>]>,
+    primary: Option<&str>,
+    remotes: &[String],
+    compact: bool,
+) -> graph::Graph {
     let spec = |name: Option<String>, start: Oid, merge: Option<usize>| {
-        let norm = name.as_deref().map(|n| normalize(n, &remotes));
+        let norm = name.as_deref().map(|n| normalize(n, remotes));
         let (persistence, group, color) = match norm.as_deref() {
             Some(n) => (
                 persistence(n, primary),
@@ -324,7 +379,9 @@ pub fn load(repo: &Repository, opts: &LoadOptions) -> Result<Snapshot> {
         if c.parents.len() > 1 {
             let (_, names) = parse_merge(&c.summary);
             for (k, &p) in c.parents.iter().enumerate().skip(1) {
-                specs.push(spec(names.get(k - 1).cloned(), p, Some(i)));
+                let origin = origins.map_or(k, |o| o[i][k]);
+                let name = origin.checked_sub(1).and_then(|o| names.get(o).cloned());
+                specs.push(spec(name, p, Some(i)));
             }
         }
     }
@@ -343,40 +400,144 @@ pub fn load(repo: &Repository, opts: &LoadOptions) -> Result<Snapshot> {
             fork_color: stash_color,
         });
     }
-    let nodes: Vec<Node> = commits
-        .iter()
-        .map(|c| Node {
-            id: c.id,
-            parents: &c.parents,
-        })
-        .collect();
-    let g = graph::layout(&nodes, specs, GROUPS, opts.compact);
+    let g = {
+        let nodes: Vec<Node> = commits
+            .iter()
+            .map(|c| Node {
+                id: c.id,
+                parents: &c.parents,
+            })
+            .collect();
+        graph::layout(&nodes, specs, GROUPS, compact)
+    };
     for (i, c) in commits.iter_mut().enumerate() {
         c.branch = g.commit_branch[i].clone();
         c.color = g.commit_color[i];
     }
+    g
+}
 
-    Ok(Snapshot {
-        workdir: repo
-            .workdir()
-            .unwrap_or_else(|| repo.path())
-            .display()
-            .to_string()
-            .trim_end_matches('/')
-            .to_string(),
-        head_name,
-        head,
-        primary: primary_name,
-        commits,
-        rows: g.rows,
-        commit_row: g.commit_row,
-        graph_width: g.width,
-        refs,
-        branches,
-        index,
-        truncated,
-        remotes,
-    })
+impl Snapshot {
+    /// The history over just the commits `keep` marks (see `filter`): their parents
+    /// rewritten to the nearest kept commits, branch tips moved down to theirs, and the
+    /// graph laid out again. Also returns, for each commit of this snapshot, the nearest
+    /// kept commit at or below it along its first-parent line, as an index into the new
+    /// snapshot.
+    pub fn filtered(&self, keep: &[bool]) -> (Snapshot, Vec<Option<usize>>) {
+        let n = self.commits.len();
+        // Loaded parents of each commit, with their positions among all its parents
+        let parents: Vec<Vec<(usize, usize)>> = self
+            .commits
+            .iter()
+            .map(|c| {
+                c.parents
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, p)| Some((*self.index.get(p)?, pos)))
+                    .collect()
+            })
+            .collect();
+        let first_parent: Vec<Option<usize>> = parents
+            .iter()
+            .map(|ps| ps.first().filter(|&&(_, pos)| pos == 0).map(|&(p, _)| p))
+            .collect();
+        let nearest = filter::nearest_kept(&first_parent, keep);
+
+        let mut new_index = vec![usize::MAX; n];
+        let mut commits = Vec::new();
+        let mut origins = Vec::new();
+        for i in (0..n).filter(|&i| keep[i]) {
+            new_index[i] = commits.len();
+            let rewritten = filter::rewritten_parents(&parents[i], &first_parent, &nearest);
+            // In the commit's own parent order: each loaded one rewritten (or dropped),
+            // and any beyond what is loaded kept, as in the whole history
+            let mut c = self.commits[i].clone();
+            let mut ids = Vec::new();
+            let mut origin = Vec::new();
+            for (pos, p) in self.commits[i].parents.iter().enumerate() {
+                let id = if self.index.contains_key(p) {
+                    match rewritten.iter().find(|&&(_, o)| o == pos) {
+                        Some(&(k, _)) => self.commits[k].id,
+                        None => continue,
+                    }
+                } else {
+                    *p
+                };
+                ids.push(id);
+                origin.push(pos);
+            }
+            c.parents = ids;
+            origins.push(origin);
+            commits.push(c);
+        }
+        // A branch whose tip is hidden starts at the nearest commit shown below it
+        let tips: Vec<(String, Oid)> = self
+            .tips
+            .iter()
+            .filter_map(|(name, id)| {
+                let k = nearest[*self.index.get(id)?]?;
+                Some((name.clone(), self.commits[k].id))
+            })
+            .collect();
+        // Hidden stashes aren't among the commits, so they trace nothing
+        let primary = self.primary_norm();
+        let g = lay_out(
+            &mut commits,
+            &tips,
+            &self.stashes,
+            Some(&origins),
+            primary.as_deref(),
+            &self.remotes,
+            self.compact,
+        );
+        let index = commits.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        let nearest = nearest
+            .into_iter()
+            .map(|k| k.map(|k| new_index[k]))
+            .collect();
+        let view = Snapshot {
+            workdir: self.workdir.clone(),
+            head_name: self.head_name.clone(),
+            head: self.head,
+            primary: self.primary.clone(),
+            commits,
+            rows: g.rows,
+            commit_row: g.commit_row,
+            graph_width: g.width,
+            refs: self.refs.clone(),
+            branches: self.branches.clone(),
+            index,
+            truncated: self.truncated,
+            remotes: self.remotes.clone(),
+            tips: self.tips.clone(),
+            stashes: self.stashes.clone(),
+            compact: self.compact,
+        };
+        (view, nearest)
+    }
+}
+
+/// The paths commit `id` changes, for the file filter: compared with its first parent,
+/// as its Files pane lists them, but without rename detection (much slower), so a
+/// renamed file gives both its names.
+pub fn changed_paths(repo: &Repository, id: Oid) -> Result<Vec<String>> {
+    let commit = repo.find_commit(id)?;
+    let tree = commit.tree()?;
+    let parent_tree = commit.parent(0).ok().map(|p| p.tree()).transpose()?;
+    let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+    let mut paths: Vec<String> = Vec::new();
+    for delta in diff.deltas() {
+        for file in [delta.old_file(), delta.new_file()] {
+            if let Some(p) = file.path_bytes() {
+                let p = String::from_utf8_lossy(p).into_owned();
+                // A delta's two sides usually have the same path
+                if paths.last() != Some(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    Ok(paths)
 }
 
 /// Strip a remote prefix: `origin/feature` -> `feature`.
@@ -642,6 +803,7 @@ pub fn detail(repo: &Repository, id: Oid) -> Result<CommitDetail> {
     let committer = commit.committer();
     Ok(CommitDetail {
         id,
+        parents: commit.parent_ids().collect(),
         message: lossy(Some(commit.message_bytes())).trim_end().to_string(),
         committer: format!(
             "{} <{}>",
@@ -857,6 +1019,8 @@ fn checked_out_elsewhere(repo: &Repository, refname: &str) -> Result<Option<Stri
 /// Building test repositories.
 #[cfg(test)]
 pub(crate) mod testing {
+    use git2::{Oid, Repository};
+
     use super::{BranchEntry, Snapshot};
 
     /// A snapshot with just these refs in the picker.
@@ -866,21 +1030,231 @@ pub(crate) mod testing {
             ..Default::default()
         }
     }
+
+    pub fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("git-graph-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Commits `changes` (path, new content; `None` deletes it) on top of the first of
+    /// `parents`, at `minute` (so graph order doesn't depend on the clock), without
+    /// touching the working tree.
+    pub fn commit(
+        repo: &Repository,
+        parents: &[Oid],
+        changes: &[(&str, Option<&str>)],
+        minute: i64,
+        msg: &str,
+    ) -> Oid {
+        let mut index = git2::Index::new().unwrap();
+        if let Some(&p) = parents.first() {
+            index
+                .read_tree(&repo.find_commit(p).unwrap().tree().unwrap())
+                .unwrap();
+        }
+        for &(path, content) in changes {
+            let Some(content) = content else {
+                index.remove_path(std::path::Path::new(path)).unwrap();
+                continue;
+            };
+            index
+                .add(&git2::IndexEntry {
+                    ctime: git2::IndexTime::new(0, 0),
+                    mtime: git2::IndexTime::new(0, 0),
+                    dev: 0,
+                    ino: 0,
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    file_size: content.len() as u32,
+                    id: repo.blob(content.as_bytes()).unwrap(),
+                    flags: 0,
+                    flags_extended: 0,
+                    path: path.as_bytes().to_vec(),
+                })
+                .unwrap();
+        }
+        let tree = repo.find_tree(index.write_tree_to(repo).unwrap()).unwrap();
+        let sig =
+            git2::Signature::new("t", "t@example.com", &git2::Time::new(minute * 60, 0)).unwrap();
+        let parents: Vec<git2::Commit> = parents
+            .iter()
+            .map(|&p| repo.find_commit(p).unwrap())
+            .collect();
+        let parents: Vec<&git2::Commit> = parents.iter().collect();
+        repo.commit(None, &sig, &sig, msg, &tree, &parents).unwrap()
+    }
+
+    /// A small git-flow history (oldest first), with `main` checked out:
+    ///
+    /// ```text
+    /// c1  README.md, src/a.rs         main
+    /// c2  src/a.rs                    main
+    /// f1  src/b.rs                    feature (deleted after the merge)
+    /// f2  README.md                   feature
+    /// c3  src/a.rs                    main
+    /// M   Merge branch 'feature'      main: brings in README.md and src/b.rs
+    /// c4  src/a.rs                    main (tip)
+    /// w1  notes.txt                   wip (tip), forked from c3
+    /// ```
+    pub fn flow_repo(name: &str) -> (std::path::PathBuf, Repository) {
+        let dir = scratch_dir(name);
+        let repo = Repository::init(&dir).unwrap();
+        let c1 = commit(
+            &repo,
+            &[],
+            &[("README.md", Some("v1")), ("src/a.rs", Some("a1"))],
+            1,
+            "c1",
+        );
+        let c2 = commit(&repo, &[c1], &[("src/a.rs", Some("a2"))], 2, "c2");
+        let f1 = commit(&repo, &[c2], &[("src/b.rs", Some("b1"))], 3, "f1");
+        let f2 = commit(&repo, &[f1], &[("README.md", Some("v2"))], 4, "f2");
+        let c3 = commit(&repo, &[c2], &[("src/a.rs", Some("a3"))], 5, "c3");
+        let m = commit(
+            &repo,
+            &[c3, f2],
+            &[("README.md", Some("v2")), ("src/b.rs", Some("b1"))],
+            6,
+            "Merge branch 'feature'",
+        );
+        let c4 = commit(&repo, &[m], &[("src/a.rs", Some("a4"))], 7, "c4");
+        let w1 = commit(&repo, &[c3], &[("notes.txt", Some("n"))], 8, "w1");
+        for (name, id) in [("main", c4), ("wip", w1)] {
+            repo.branch(name, &repo.find_commit(id).unwrap(), true)
+                .unwrap();
+        }
+        repo.set_head("refs/heads/main").unwrap();
+        (dir, repo)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::testing::{commit, flow_repo, scratch_dir};
     use super::*;
+    use crate::matcher::Matcher;
 
     fn v(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()
     }
 
-    fn scratch_dir(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("git-graph-test-{}-{name}", std::process::id()));
+    fn opts() -> LoadOptions {
+        LoadOptions {
+            all: true,
+            limit: 1000,
+            primary: None,
+            compact: true,
+            stash: false,
+        }
+    }
+
+    /// The commits `filters` keep, through the same path index the app uses.
+    fn keep(repo: &Repository, snap: &Snapshot, filters: &[&str]) -> Vec<bool> {
+        let mut paths = filter::PathIndex::default();
+        for c in &snap.commits {
+            paths.insert(c.id, changed_paths(repo, c.id).unwrap());
+        }
+        let filters: Vec<Matcher> = filters
+            .iter()
+            .map(|f| Matcher::new(f, true).unwrap())
+            .collect();
+        paths.keep(snap.commits.iter().map(|c| c.id), &filters)
+    }
+
+    fn summaries(snap: &Snapshot) -> Vec<&str> {
+        snap.commits.iter().map(|c| c.summary.as_str()).collect()
+    }
+
+    #[test]
+    fn keeping_every_commit_draws_the_same_graph() {
+        let (dir, repo) = flow_repo("keep-all");
+        // The whole history, and one cut short by -n (parents beyond it stay)
+        for limit in [1000, 5] {
+            let full = load(&repo, &LoadOptions { limit, ..opts() }).unwrap();
+            let (view, nearest) = full.filtered(&vec![true; full.commits.len()]);
+            let rows = |s: &Snapshot| -> Vec<String> {
+                let row = |r: &Row| r.cells.iter().map(graph::Cell::ch).collect();
+                s.rows.iter().map(row).collect()
+            };
+            assert_eq!(rows(&view), rows(&full), "limit {limit}");
+            let commits = |s: &Snapshot| -> Vec<(Oid, Vec<Oid>, Option<String>, usize)> {
+                let c = |c: &CommitInfo| (c.id, c.parents.clone(), c.branch.clone(), c.color);
+                s.commits.iter().map(c).collect()
+            };
+            assert_eq!(commits(&view), commits(&full), "limit {limit}");
+            let all: Vec<Option<usize>> = (0..full.commits.len()).map(Some).collect();
+            assert_eq!(nearest, all);
+        }
         let _ = std::fs::remove_dir_all(&dir);
-        dir
+    }
+
+    #[test]
+    fn file_filter_keeps_commits_that_change_matching_files() {
+        let (dir, repo) = flow_repo("filter");
+        let full = load(&repo, &opts()).unwrap();
+        assert_eq!(
+            summaries(&full),
+            [
+                "w1",
+                "c4",
+                "Merge branch 'feature'",
+                "c3",
+                "f2",
+                "f1",
+                "c2",
+                "c1"
+            ]
+        );
+
+        // The merge counts too: compared with its first parent it brings in README.md
+        let (view, nearest) = full.filtered(&keep(&repo, &full, &["readme"]));
+        assert_eq!(summaries(&view), ["Merge branch 'feature'", "f2", "c1"]);
+        let id = |s: &str| full.commits.iter().find(|c| c.summary == s).unwrap().id;
+        // Parents skip the hidden commits: the merge's trunk side ends at c1
+        assert_eq!(view.commits[0].parents, [id("c1"), id("f2")]);
+        assert_eq!(view.commits[1].parents, [id("c1")]);
+        // The merged branch is still named from the merge message
+        let branches: Vec<_> = view.commits.iter().map(|c| c.branch.as_deref()).collect();
+        assert_eq!(branches, [Some("main"), Some("feature"), Some("main")]);
+        // Hidden commits lead to the nearest one shown on their first-parent line
+        assert_eq!(nearest[0], Some(2)); // w1 -> c3 -> c2 -> c1
+        assert_eq!(nearest[1], Some(0)); // c4 -> the merge
+        let rows: Vec<String> = view
+            .rows
+            .iter()
+            .map(|r| r.cells.iter().map(graph::Cell::ch).collect::<String>())
+            .map(|s| s.trim_end().to_string())
+            .collect();
+        assert_eq!(rows, ["○<╮", "│ ●", "├─╯", "●"]);
+
+        // `!`: commits that change something other than Rust files
+        let (view, _) = full.filtered(&keep(&repo, &full, &[r"!\.rs$"]));
+        assert_eq!(
+            summaries(&view),
+            ["w1", "Merge branch 'feature'", "f2", "c1"]
+        );
+        // Nothing matches: an empty history
+        let (view, nearest) = full.filtered(&keep(&repo, &full, &["nothing"]));
+        assert!(view.commits.is_empty() && view.rows.is_empty());
+        assert!(nearest.iter().all(Option::is_none));
+
+        // A rename gives both names (the filter doesn't detect renames)
+        let c4 = id("c4");
+        let renamed = commit(
+            &repo,
+            &[c4],
+            &[("src/a.rs", None), ("src/z.rs", Some("a4"))],
+            9,
+            "rename",
+        );
+        assert_eq!(
+            changed_paths(&repo, renamed).unwrap(),
+            ["src/a.rs", "src/z.rs"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn commit_file(repo: &Repository, file: &str, msg: &str) -> Oid {

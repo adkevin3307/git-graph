@@ -45,7 +45,6 @@ impl Matcher {
         })
     }
 
-    #[allow(dead_code)] // monitor only highlights matches; the others filter with it
     pub fn is_match(&self, text: &str) -> bool {
         self.regex.is_match(text) != self.invert
     }

@@ -57,6 +57,10 @@ graph that you can browse, search and diff from the keyboard.
   small input box: regex with smart case, matches highlighted and the first
   one selected while you type, `n`/`N` to step through them and `esc` to
   hide the highlights. See [Shared search](#shared-search).
+- **Filter by file**: `&` shows only the commits that change a file whose
+  path matches (regex, smart case), with the graph drawn again over just
+  those commits, like `git log -- <path>`. See
+  [Filtering by file](#filtering-by-file).
 - **Stashes** appear as `stash@{n}` commits hanging off the commit they were
   made on, with their changed files and diff (hide them with `--no-stash`).
 - **Branch, tag & stash picker** that filters with a regex (smart case), like
@@ -172,13 +176,16 @@ diff follows the file), and scroll the commit details and the diff.
 | `←`/`→` | Previous / next pane: commits, commit, files, diff |
 | `enter` | Open: the files, then a file's diff |
 
-**Search**
+**Search & filter**
 
 | Key | Action |
 |---|---|
 | `/` | Search (regex, smart case; whole message, author, email, hash, refs) |
 | `n`/`N` | Next / previous match |
-| `esc` | Hide search highlights, then back to the commits |
+| `&` | Add a file filter: only commits that change a matching file (filters stack) |
+| `&` then `!pattern` | Add a file filter: hide commits that change only matching files |
+| `&` then `enter` (empty) | Remove all filters |
+| `esc` | Hide search highlights, then back to the commits, then remove the last filter |
 
 **Commits**
 
@@ -200,7 +207,7 @@ diff follows the file), and scroll the commit details and the diff.
 | `z` | Maximize / restore |
 | `esc` | Back to the commits |
 
-**Input box** (the `/` box and the branch picker)
+**Input box** (the `/` and `&` boxes and the branch picker)
 
 | Key | Action |
 |---|---|
@@ -242,7 +249,8 @@ keys do the same thing in all three:
 | `H`/`L` | Left / right half a page |
 | `home`/`end` | Line start / end (not top / bottom) |
 | `/`, `n`/`N` | Search (regex, smart case), next / previous match |
-| `esc` | Hide search highlights, then go back |
+| `&` | Filter: show only what matches (lines, or in git-graph the commits that change a matching file); `&` again narrows, `!pattern` hides |
+| `esc` | Hide search highlights, then go back, then remove the newest filter |
 | `w` | Toggle wrap (track, monitor) |
 | `r` | Refresh: redraw the screen, and run the command again (monitor) or reload the repository (git-graph) |
 | `?` | Help, in the same window everywhere (`j`/`k` or the wheel scroll it; any other key closes it) |
@@ -286,6 +294,23 @@ HEAD.
   keeps the search (the title then says `hidden`), like vim's `:noh`; `n`/`N`
   show them again and jump to the next / previous match.
 
+### Shared filter
+
+`&` opens the same input box, titled Filter, and adds a filter:
+
+- A filter is a pattern like a search's: a regular expression with smart
+  case, matched literally when it is invalid. track and monitor keep the lines
+  that match; git-graph keeps the commits that change a file whose path
+  matches.
+- Filters stack: each one narrows what the others leave. A pattern starting
+  with `!` hides what matches instead (`\!` matches a literal `!`).
+- `enter` on an empty box removes all filters; `esc` removes the newest one,
+  after hiding the search highlights and going back.
+- The main panel's title lists the filters and what they leave, e.g.
+  `filter: error & !debug  8 of 120 lines`
+  (git-graph: `files: README  75 of 10030 commits`).
+- The search, `n`/`N` and copying with the mouse work on what the filters leave.
+
 ### Shared screen layout
 
 All three draw the same frame:
@@ -296,7 +321,7 @@ All three draw the same frame:
 │ content                                                                       █
 │                                                                               ║
 ╰──────────────────────────────────────────────────────────────────────────────╯
- j/k down/up  g/G top/bottom  / search  n/N next/prev  tool keys…  esc back  ? help  q quit
+ j/k down/up  g/G top/bottom  / search  n/N next/prev  & filter  tool keys…  esc back  ? help  q quit
 ```
 
 - The header starts with the tool's name on a cyan badge, then what it shows
@@ -307,9 +332,9 @@ All three draw the same frame:
 - A panel whose content doesn't fit has a scrollbar on its right border, in
   the border's color (cyan when the panel is focused). Nothing is drawn over
   the bottom border.
-- The footer lists keys in the same order everywhere: movement, search, the
-  tool's most used keys (`?` lists them all), `esc` back where it applies,
-  then `? help` and `q quit`.
+- The footer lists keys in the same order everywhere: movement, search,
+  filter, the tool's most used keys (`?` lists them all), `esc` back where it
+  applies, then `? help` and `q quit`.
   Keys are cyan and their descriptions gray; on a narrow terminal the tool's
   own keys are dropped first, then `? help`, and a hint is never cut in
   half. A status message (yellow) replaces the hints until the next key.
@@ -386,18 +411,50 @@ rows, merges and forks are drawn the same way.
 - **Column ties** between equally long branches are broken in a fixed order;
   gleisbau's choice varies from run to run.
 
+## Filtering by file
+
+`&` keeps only the commits that change a file whose path matches, like
+`git log -- <path>`, and draws the graph again over just those commits. The
+Commits title shows the filters and what they leave, e.g.
+`files: README  75 of 10030 commits`.
+
+- **A commit's changes** are what its Files pane lists: the files that differ
+  from its first parent. So a merge shows up when the branch it merged changed
+  a matching file, and you see both the change and where it came into the
+  branch; `git log -- <path>` hides most such merges. Renames aren't followed,
+  but a renamed file matches by either name.
+- **Patterns** are regular expressions with smart case, matched against the
+  whole path from the top of the repository: `README`, `^src/`, `\.toml$`.
+  Filters stack and a file must pass them all; a commit is shown when at least
+  one of its files does. `!pattern` passes the files that don't match, so
+  `&!\.lock$` hides the commits that change only lock files.
+- **The first filter scans** the changed files of every loaded commit: about a
+  second for 10,000 commits of a mid-sized repository. The scan starts when
+  `&` opens the box and runs between frames, so keys keep working; the box and
+  the title show how far it has got. It is done once, and `r` scans only the
+  new commits.
+- **The graph** links each commit shown to the nearest commits shown on its
+  parents' first-parent lines, which is how git simplifies history for
+  `git log -- <path>`. A branch whose tip is hidden starts at its nearest
+  commit shown. The commit details still list the commit's own parents,
+  dimmed when they are hidden.
+- **Jumping to a hidden commit** (`H`, or a ref from the picker) selects the
+  nearest commit shown below it instead, and says so. The search, `n`/`N` and
+  `p`/`m`/`c` work on the commits shown.
+
 ## Development
 
 ```sh
 cargo fmt
 cargo clippy --all-targets
-cargo test     # graph layout, merge-message parsing, selection, search and editor tests
+cargo test     # graph layout, file filter, merge-message parsing, selection, search and editor tests
 ```
 
 | File | Contents |
 |---|---|
 | `src/graph.rs` | Branch tracing, column assignment, connector rows and drawing (pure, unit-tested) |
-| `src/repo.rs` | Loading history, refs and branch specs with git2; commit details, diffs, checkout |
+| `src/filter.rs` | File filter: each commit's changed paths, and parents rewritten to the commits shown (pure, unit-tested) |
+| `src/repo.rs` | Loading history, refs and branch specs with git2; the filtered history; commit details, changed paths, diffs, checkout |
 | `src/app.rs` | Application state and key/mouse handling |
 | `src/ui.rs` | Rendering with ratatui |
 | `src/selection.rs` | Mouse text selection and copying |
