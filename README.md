@@ -479,3 +479,6 @@ carried between them:
 - The same `[profile.release]` (LTO, one codegen unit, stripped) and
   `rust-version = "1.88"`; dependencies are listed alphabetically, with the
   same versions where they overlap.
+- The tools' own versions (`version` in `Cargo.toml`) keep the same major
+  and minor numbers; only the patch number may differ. A new minor or major
+  version is released in all three together, each at patch 0.
