@@ -248,10 +248,12 @@ keys do the same thing in all three:
 | `h`/`l` | Left / right 4 columns |
 | `H`/`L` | Left / right half a page |
 | `home`/`end` | Line start / end (not top / bottom) |
+| `:` | Go to line number (track, monitor) |
 | `/`, `n`/`N` | Search (regex, smart case), next / previous match |
 | `&` | Filter: show only what matches (lines, or in git-graph the commits that change a matching file); `&` again narrows, `!pattern` hides |
 | `esc` | Hide search highlights, then go back, then remove the newest filter |
 | `w` | Toggle wrap (track, monitor) |
+| `#` | Toggle line numbers (track, monitor) |
 | `r` | Refresh: redraw the screen, and run the command again (monitor) or reload the repository (git-graph) |
 | `?` | Help, in the same window everywhere (`j`/`k` or the wheel scroll it; any other key closes it) |
 | `q`, `ctrl-c` | Quit (in an input box, `ctrl-c` cancels it like `esc`) |
