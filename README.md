@@ -53,6 +53,10 @@ graph that you can browse, search and diff from the keyboard.
 - **Diffs in place of the graph** with the commit details and file list still
   visible; maximize with `z`, scroll sideways with `h`/`l`, `tab` through
   files.
+- **Whole files**: `f` shows the file as it is at that commit instead of its
+  diff, with syntax colors from [bat](https://github.com/sharkdp/bat) when it
+  is installed. `#` numbers the lines, `:` goes to a line, and `d` marks what
+  the commit changed. See [Whole files](#whole-files).
 - **Search** across the whole message (subject and body), author, email, hash and branch/tag names in a
   small input box: regex with smart case, matches highlighted and the first
   one selected while you type, `n`/`N` to step through them and `esc` to
@@ -78,8 +82,22 @@ graph that you can browse, search and diff from the keyboard.
 
 ## Install
 
-Requires Rust 1.88 or newer and a C compiler (for libgit2, which the `git2`
-crate builds if your system doesn't provide it).
+### Prerequisites
+
+- **To build:** Rust 1.88 or newer, and a C compiler for libgit2, which the
+  `git2` crate builds if your system doesn't provide it.
+- **For syntax colors:** [bat](https://github.com/sharkdp/bat). git-graph runs
+  it to color files shown whole (`f`); without bat they are shown uncolored,
+  and everything else works the same.
+
+  ```sh
+  sudo pacman -S bat     # Arch Linux
+  brew install bat       # macOS
+  sudo apt install bat   # Debian, Ubuntu: the command is batcat, which git-graph also finds
+  cargo install bat      # anywhere else
+  ```
+
+Then, from the checkout:
 
 ```sh
 cargo install --path .
@@ -204,10 +222,14 @@ diff follows the file), and scroll the commit details and the diff.
 | Key | Action |
 |---|---|
 | `tab` / `shift-tab` | Next / previous file (wrapping around) |
+| `f` | The whole file at the commit / back to the diff (also from the file list) |
+| `#` | Toggle line numbers (whole file) |
+| `:` | Go to line number (whole file) |
+| `d` | Mark the commit's changes (whole file) |
 | `z` | Maximize / restore |
 | `esc` | Back to the commits |
 
-**Input box** (the `/` and `&` boxes and the branch picker)
+**Input box** (the `/`, `&` and `:` boxes and the branch picker)
 
 | Key | Action |
 |---|---|
@@ -248,12 +270,13 @@ keys do the same thing in all three:
 | `h`/`l` | Left / right 4 columns |
 | `H`/`L` | Left / right half a page |
 | `home`/`end` | Line start / end (not top / bottom) |
-| `:` | Go to line number (track, monitor) |
+| `:` | Go to line number (track, monitor, and git-graph's whole files) |
 | `/`, `n`/`N` | Search (regex, smart case), next / previous match |
 | `&` | Filter: show only what matches (lines, or in git-graph the commits that change a matching file); `&` again narrows, `!pattern` hides |
 | `esc` | Hide search highlights, then go back, then remove the newest filter |
 | `w` | Toggle wrap (track, monitor) |
-| `#` | Toggle line numbers (track, monitor) |
+| `#` | Toggle line numbers (track, monitor, and git-graph's whole files) |
+| `d` | Show what changed: since the previous run (monitor), or what the commit changed (git-graph's whole files) |
 | `r` | Refresh: redraw the screen, and run the command again (monitor) or reload the repository (git-graph) |
 | `?` | Help, in the same window everywhere (`j`/`k` or the wheel scroll it; any other key closes it) |
 | `q`, `ctrl-c` | Quit (in an input box, `ctrl-c` cancels it like `esc`) |
@@ -356,8 +379,9 @@ Drag over a pane (commits, commit details, files or diff) to select text;
 the selection stays within the pane where it started. Dragging past the top
 or bottom edge scrolls the commit details and the diff. When you release the
 button, the text is copied to the system clipboard with OSC 52, like `y`
-does for a commit hash; in the diff, whole lines are copied even when they
-are scrolled sideways. Inside tmux, run `tmux set -s set-clipboard on`.
+does for a commit hash; in the diff and a whole file, whole lines are copied
+even when they are scrolled sideways, and a whole file's line numbers are left
+out. Inside tmux, run `tmux set -s set-clipboard on`.
 
 Shift + drag (Option + drag in iTerm2) still gives your terminal's own
 selection, or start `git-graph --no-mouse` to leave the mouse to the
@@ -444,19 +468,55 @@ Commits title shows the filters and what they leave, e.g.
   nearest commit shown below it instead, and says so. The search, `n`/`N` and
   `p`/`m`/`c` work on the commits shown.
 
+## Whole files
+
+`f` in a file's diff shows the whole file as it is at that commit, and `f`
+again goes back to the diff. Either way, the lines you were reading stay on
+screen. `f` in the file list opens the selected file whole directly.
+
+```
+╭ 9348a33e src/app.rs  [2/3]  whole file · changes ─────────────╮
+│ 159 │     filter_history: Vec<String>,                         │
+│ 160 ▌     /// The go-to-line box is open (`:`); `editor` …     │
+│ 161 ▌     pub goto_open: bool,                                 │
+│ 162 │     pub message: Option<String>,                         │
+```
+
+- **Colors** come from [bat](https://github.com/sharkdp/bat), when it is
+  installed (see [Prerequisites](#prerequisites)). git-graph pipes the file
+  through `bat` in the background, so the file shows at once and its colors
+  follow a moment later: about 70 ms for a 1,700-line file. Your bat theme
+  (`BAT_THEME` or bat's config file) and syntax mappings apply, and every
+  language bat knows is colored, including any you added with
+  `bat cache --build`. Colors are left out without bat and for files over
+  2 MiB; the footer says once when bat is missing.
+- **`#`** toggles line numbers and **`:`** goes to a line, as in track and
+  monitor: the line goes to the middle of the screen, and the numbers stay on
+  the left when scrolling sideways.
+- **`d`** marks what the commit changed: `▌` in green beside the lines it
+  added or changed, and in red where it removed lines (`▔` above the line that
+  follows them, `▁` below the last line when they were at the end). The title
+  then says `changes`.
+- `#` and `d` stay as you set them for other files and commits, and `tab`
+  moves to the next file still showing it whole.
+- **A file the commit deletes** is shown as it was before the commit, every
+  line marked as removed. Binary files, submodules and files over 16 MiB show
+  a note instead.
+
 ## Development
 
 ```sh
 cargo fmt
 cargo clippy --all-targets
-cargo test     # graph layout, file filter, merge-message parsing, selection, search and editor tests
+cargo test     # graph layout, file filter, whole file, merge-message parsing, selection, search and editor tests
 ```
 
 | File | Contents |
 |---|---|
 | `src/graph.rs` | Branch tracing, column assignment, connector rows and drawing (pure, unit-tested) |
 | `src/filter.rs` | File filter: each commit's changed paths, and parents rewritten to the commits shown (pure, unit-tested) |
-| `src/repo.rs` | Loading history, refs and branch specs with git2; the filtered history; commit details, changed paths, diffs, checkout |
+| `src/repo.rs` | Loading history, refs and branch specs with git2; the filtered history; commit details, changed paths, diffs, files as of a commit and what it changed in them, checkout |
+| `src/highlight.rs` | Syntax colors for whole files: runs bat in the background and reads its colored output |
 | `src/app.rs` | Application state and key/mouse handling |
 | `src/ui.rs` | Rendering with ratatui |
 | `src/selection.rs` | Mouse text selection and copying |

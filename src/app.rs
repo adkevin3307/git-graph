@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -8,9 +10,12 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 
 use crate::filter::PathIndex;
+use crate::highlight::{self, SourceLine};
 use crate::input::{LineEditor, push_history};
 use crate::matcher::Matcher;
-use crate::repo::{self, CommitDetail, DiffLine, LoadOptions, RefKind, Snapshot};
+use crate::repo::{
+    self, CommitDetail, DiffLine, FileAt, FileContent, LoadOptions, Mark, RefKind, Snapshot,
+};
 use crate::selection::{Pane, PaneLayout, Selection};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,6 +37,8 @@ pub enum Mode {
     Search,
     /// The file filter box (`&`) is open; what is typed is in `App::editor`.
     Filter,
+    /// The go-to-line box (`:` in the whole-file view); what is typed is in `App::editor`.
+    Goto,
     /// Branch picker; the filter is typed into `App::editor`.
     Branches {
         selected: usize,
@@ -53,12 +60,45 @@ pub enum Pending {
 pub struct DiffView {
     pub title: String,
     pub lines: Vec<DiffLine>,
+    /// Scroll position of what is shown: the diff, or the whole file.
     pub scroll: usize,
     /// Horizontal scroll (columns).
     pub hscroll: usize,
-    /// Width of the longest line, to bound horizontal scrolling.
+    /// Width of the longest diff line, to bound horizontal scrolling.
     pub max_width: usize,
     pub file_index: Option<usize>,
+    /// The file as of the commit, shown whole instead of the diff (`f`).
+    pub file: Option<FileView>,
+}
+
+impl DiffView {
+    /// Rows of what is shown: the whole file or the diff.
+    pub fn rows(&self) -> usize {
+        self.file
+            .as_ref()
+            .map_or(self.lines.len(), |f| f.lines.len())
+    }
+
+    /// Width of the widest row shown.
+    pub fn width(&self) -> usize {
+        self.file.as_ref().map_or(self.max_width, |f| f.max_width)
+    }
+}
+
+/// A file shown whole (`f`): its lines as of the commit, colored by bat when it is
+/// installed, and what the commit did to each of them.
+pub struct FileView {
+    pub lines: Vec<SourceLine>,
+    /// What the commit did to each line (`d` shows it).
+    pub marks: Vec<Mark>,
+    /// Width of the longest line, to bound horizontal scrolling.
+    pub max_width: usize,
+    /// The commit deletes the file: it is shown as it was before.
+    pub before: bool,
+    /// Not text (a binary file, a submodule, a very large file): `lines` says why.
+    pub note: bool,
+    /// The colored lines from bat, while it is still working.
+    coloring: Option<Receiver<Vec<SourceLine>>>,
 }
 
 pub struct App {
@@ -113,6 +153,17 @@ pub struct App {
     pub diff_area: Rect,
     /// Diff fills the whole area, hiding commit details and files (toggle: z).
     pub diff_maximized: bool,
+    /// Where the diff panel's text was drawn (right of the line numbers of a whole file).
+    pub diff_text: Rect,
+    /// Line numbers in the whole-file view (#), as in track and monitor.
+    pub line_numbers: bool,
+    /// Marks of what the commit changed in the whole-file view (d), like monitor's
+    /// differences; off at first.
+    pub show_marks: bool,
+    /// bat, which colors files shown whole; without it they are uncolored.
+    pub bat: Option<PathBuf>,
+    /// Whether the footer has said that colors need bat.
+    bat_hinted: bool,
     /// Scroll offset of the commit details pane, and where it was drawn.
     pub commit_scroll: u16,
     /// Largest useful `commit_scroll`, from the last draw.
@@ -163,6 +214,11 @@ impl App {
             files_offset: 0,
             diff_area: Rect::default(),
             diff_maximized: false,
+            diff_text: Rect::default(),
+            line_numbers: false,
+            show_marks: false,
+            bat: highlight::find_bat(),
+            bat_hinted: false,
             commit_scroll: 0,
             commit_max: 0,
             commit_area: Rect::default(),
@@ -314,6 +370,7 @@ impl App {
     /// `budget`, and once all are scanned shows what the filters leave. Returns whether
     /// there is more to do.
     pub fn work(&mut self, budget: Duration) -> bool {
+        let coloring = self.receive_colors();
         let wanted = matches!(self.mode, Mode::Filter) || !self.filters.is_empty();
         if wanted && !self.scan_done() {
             self.scan(budget);
@@ -325,7 +382,32 @@ impl App {
         {
             self.apply_filters();
         }
-        wanted && !self.scan_done()
+        coloring || (wanted && !self.scan_done())
+    }
+
+    /// Takes bat's colors for the file shown whole once they are ready; true while bat
+    /// is still working on them.
+    fn receive_colors(&mut self) -> bool {
+        let Some(file) = self.diff.as_mut().and_then(|d| d.file.as_mut()) else {
+            return false;
+        };
+        let Some(colors) = &file.coloring else {
+            return false;
+        };
+        match colors.try_recv() {
+            Ok(lines) => {
+                // The same text as shown so far, now with colors
+                file.lines = lines;
+                file.coloring = None;
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            // bat failed: the file stays uncolored
+            Err(TryRecvError::Disconnected) => {
+                file.coloring = None;
+                false
+            }
+        }
     }
 
     /// Scans the changed files of the next commits for at most `budget`.
@@ -518,7 +600,13 @@ impl App {
     /// The full text of a content row of the selection's pane.
     pub fn selection_row_text(&self, sel: &Selection, row: usize) -> Option<String> {
         match sel.pane {
-            Pane::Diff => self.diff.as_ref()?.lines.get(row).map(|l| l.text.clone()),
+            // A whole file's text, without its line numbers
+            Pane::Diff => match self.diff.as_ref()? {
+                DiffView {
+                    file: Some(file), ..
+                } => file.lines.get(row).map(|l| l.text.clone()),
+                d => d.lines.get(row).map(|l| l.text.clone()),
+            },
             _ => sel.rows.get(&row).cloned(),
         }
     }
@@ -544,16 +632,16 @@ impl App {
             d.scroll = d
                 .scroll
                 .saturating_add_signed(delta)
-                .min(d.lines.len().saturating_sub(1));
+                .min(d.rows().saturating_sub(1));
         } else {
             self.move_by(delta);
         }
     }
 
     fn hscroll(&mut self, delta: isize) {
-        let width = self.diff_area.width as usize;
+        let width = self.diff_text.width as usize;
         if let Some(d) = &mut self.diff {
-            let max = d.max_width.saturating_sub(width);
+            let max = d.width().saturating_sub(width);
             d.hscroll = d.hscroll.saturating_add_signed(delta).min(max);
         }
     }
@@ -643,6 +731,7 @@ impl App {
             },
             Mode::Search => self.key_search(key),
             Mode::Filter => self.key_filter(key),
+            Mode::Goto => self.key_goto(key),
             Mode::Branches { .. } => self.key_branches(key),
             Mode::Confirm { .. } => {
                 let Mode::Confirm { action, .. } = std::mem::replace(&mut self.mode, Mode::Normal)
@@ -707,6 +796,14 @@ impl App {
                     }
                 }
             },
+            // The selected file whole, as of the commit
+            KeyCode::Char('f') if self.focus == Focus::Files => {
+                self.open_diff(Some(self.file_selected));
+                if self.diff.is_some() {
+                    self.toggle_file();
+                    self.focus = Focus::Diff;
+                }
+            }
             // Esc first hides the search highlights (n / N show them again), then goes
             // back to the commits, then removes the newest file filter.
             KeyCode::Esc if self.search.is_some() && !self.search_hidden => {
@@ -784,6 +881,22 @@ impl App {
             KeyCode::Char('?') => self.mode = Mode::Help { scroll: 0 },
             KeyCode::Char('y') => self.yank(),
             KeyCode::Char('r') => return self.refresh(),
+            KeyCode::Char('f') => {
+                self.toggle_file();
+                self.focus = Focus::Diff;
+                return;
+            }
+            // The whole file's own keys
+            KeyCode::Char('#' | ':' | 'd') if !ctrl && !self.whole_file() => {
+                self.status = "#, : and d work in the whole file (f)".into();
+                return;
+            }
+            KeyCode::Char('#') => return self.line_numbers = !self.line_numbers,
+            KeyCode::Char(':') => {
+                self.editor.clear();
+                return self.mode = Mode::Goto;
+            }
+            KeyCode::Char('d') if !ctrl => return self.show_marks = !self.show_marks,
             _ => {}
         }
         if self.focus == Focus::Files {
@@ -809,9 +922,9 @@ impl App {
             return;
         }
         let page = self.page as isize;
-        let wide = (self.diff_area.width as isize / 2).max(1);
+        let wide = (self.diff_text.width as isize / 2).max(1);
         let d = self.diff.as_mut().unwrap();
-        let max = d.lines.len().saturating_sub(1);
+        let max = d.rows().saturating_sub(1);
         let mut scroll = |delta: isize| d.scroll = d.scroll.saturating_add_signed(delta).min(max);
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => scroll(1),
@@ -868,6 +981,8 @@ impl App {
     }
 
     fn open_diff(&mut self, file: Option<usize>) {
+        // Moving to another file keeps showing files whole
+        let whole = file.is_some() && self.whole_file();
         let Some(detail) = &self.detail else { return };
         let f = file.and_then(|i| detail.files.get(i));
         if file.is_some() && f.is_none() {
@@ -898,10 +1013,93 @@ impl App {
                     hscroll: 0,
                     max_width,
                     file_index: file,
-                })
+                    file: None,
+                });
+                if whole {
+                    self.toggle_file();
+                }
             }
             Err(e) => self.status = format!("Diff failed: {e:#}"),
         }
+    }
+
+    /// A file is shown whole (`f`) in place of its diff.
+    pub fn whole_file(&self) -> bool {
+        self.diff.as_ref().is_some_and(|d| d.file.is_some())
+    }
+
+    /// f: the diff's file shown whole, as of the commit, or back to its diff. Either way
+    /// the lines that were on screen stay in view.
+    fn toggle_file(&mut self) {
+        let page = self.page;
+        let Some(d) = self.diff.as_mut() else { return };
+        if let Some(file) = d.file.take() {
+            d.scroll = diff_scroll_for(&d.lines, d.scroll, file.before, page);
+            return;
+        }
+        let file = self
+            .detail
+            .as_ref()
+            .and_then(|detail| Some((detail.id, detail.files.get(d.file_index?)?)));
+        let Some((id, f)) = file else {
+            self.status = "f shows one file whole: pick one with tab first".into();
+            return;
+        };
+        let at = match repo::file_at(&self.repo, id, f) {
+            Ok(at) => at,
+            Err(e) => {
+                self.status = format!("Can't show the file: {e:#}");
+                return;
+            }
+        };
+        if self.bat.is_none() && matches!(at.content, FileContent::Text(_)) && !self.bat_hinted {
+            self.bat_hinted = true;
+            self.status = "Install bat for syntax colors (see the README)".into();
+        }
+        let view = file_view(at, &f.path, self.bat.as_deref());
+        d.scroll = file_scroll_for(&d.lines, d.scroll, view.before);
+        d.file = Some(view);
+    }
+
+    /// Keys in the go-to-line box (`:` in the whole file), as in track and monitor.
+    fn key_goto(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Char('c') if ctrl => self.mode = Mode::Normal,
+            KeyCode::Backspace if self.editor.text().is_empty() => self.mode = Mode::Normal,
+            KeyCode::Enter => {
+                self.mode = Mode::Normal;
+                let text = self.editor.text().trim().to_string();
+                match text.parse::<usize>() {
+                    Ok(n) if n > 0 => self.goto_line(n),
+                    _ if text.is_empty() => {}
+                    _ => self.status = format!("Invalid line number: {text}"),
+                }
+            }
+            _ => {
+                edit_input(&mut self.editor, key);
+            }
+        }
+    }
+
+    /// Puts line `n` of the whole file in the middle of the view, as `:` does in track
+    /// and monitor (near the end, the view stays full).
+    fn goto_line(&mut self, n: usize) {
+        let page = self.page;
+        let Some(d) = self.diff.as_mut() else { return };
+        let total = match &d.file {
+            Some(file) if !file.note => file.lines.len(),
+            Some(_) => 0,
+            None => return,
+        };
+        if n > total {
+            self.status = format!("Line {n} is past the end (last is {total})");
+            return;
+        }
+        d.scroll = (n - 1)
+            .saturating_sub(page / 2)
+            .min(total.saturating_sub(page));
     }
 
     /// Jump to the merge's second parent; pressing `m` again right after
@@ -1251,6 +1449,72 @@ fn edit_input(editor: &mut LineEditor, key: KeyEvent) -> bool {
     true
 }
 
+/// A file to show whole: uncolored at first, and colored once bat is done with it.
+fn file_view(at: FileAt, path: &str, bat: Option<&Path>) -> FileView {
+    let (lines, note, coloring) = match at.content {
+        FileContent::Text(text) => {
+            let lines = highlight::plain_lines(&text);
+            let coloring = bat
+                .filter(|_| !lines.is_empty() && text.len() <= highlight::MAX_COLORED)
+                .map(|bat| highlight::color(bat, path, text));
+            (lines, false, coloring)
+        }
+        FileContent::Note(text) => (
+            vec![SourceLine {
+                text,
+                spans: Vec::new(),
+            }],
+            true,
+            None,
+        ),
+    };
+    // In display columns: CJK text is twice as wide as its characters
+    let max_width = lines
+        .iter()
+        .map(|l| ratatui::text::Line::raw(l.text.as_str()).width())
+        .max()
+        .unwrap_or(0);
+    FileView {
+        lines,
+        marks: at.marks,
+        max_width,
+        before: at.before,
+        note,
+        coloring,
+    }
+}
+
+/// A diff line's number in the file after the commit, or before it.
+fn line_no(line: &DiffLine, before: bool) -> Option<usize> {
+    let n = if before { line.old_no } else { line.new_no };
+    n.map(|n| n as usize)
+}
+
+/// Where the whole file starts, for the diff scrolled to `scroll`: the first diff line on
+/// screen that is in the file stays on its screen row.
+fn file_scroll_for(lines: &[DiffLine], scroll: usize, before: bool) -> usize {
+    lines
+        .iter()
+        .skip(scroll)
+        .enumerate()
+        .find_map(|(row, l)| Some(line_no(l, before)?.saturating_sub(1 + row)))
+        .unwrap_or(0)
+}
+
+/// Where the diff starts, for the whole file scrolled to `scroll`: the first diff line at
+/// or below the file's top line, on the row it had in the file (at most a third of `page`
+/// down); past the last change, the end of the diff.
+fn diff_scroll_for(lines: &[DiffLine], scroll: usize, before: bool, page: usize) -> usize {
+    lines
+        .iter()
+        .enumerate()
+        .find_map(|(i, l)| {
+            let n = line_no(l, before)?;
+            (n > scroll).then(|| i.saturating_sub((n - 1 - scroll).min(page / 3)))
+        })
+        .unwrap_or_else(|| lines.len().saturating_sub(page))
+}
+
 /// What the search box restores on cancel.
 struct SearchOrigin {
     selected: usize,
@@ -1305,7 +1569,7 @@ fn inside(r: Rect, x: u16, y: u16, border: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repo::testing::{flow_repo, with_branches};
+    use crate::repo::testing::{commit, flow_repo, scratch_dir, with_branches};
     use crate::repo::{BranchEntry, RefLabel};
 
     fn app(name: &str) -> (std::path::PathBuf, App) {
@@ -1443,5 +1707,203 @@ mod tests {
         // Smart case, and an invalid regex is matched literally
         assert_eq!(names("MAIN"), Vec::<&str>::new());
         assert_eq!(names("c++"), ["feature/c++"]);
+    }
+
+    /// A repository whose HEAD commit changes line 30 of a 60-line file and removes its
+    /// line 45, and changes README.md.
+    fn code_app(name: &str) -> (std::path::PathBuf, App) {
+        let dir = scratch_dir(name);
+        let repo = Repository::init(&dir).unwrap();
+        let lines = |f: &dyn Fn(usize) -> Option<String>| -> String {
+            (1..=60).filter_map(f).map(|l| l + "\n").collect()
+        };
+        let before = lines(&|i| Some(format!("line {i}")));
+        let after = lines(&|i| match i {
+            30 => Some("line 30 changed".into()),
+            45 => None,
+            i => Some(format!("line {i}")),
+        });
+        let c1 = commit(
+            &repo,
+            &[],
+            &[("src/a.rs", Some(&before)), ("README.md", Some("readme\n"))],
+            1,
+            "c1",
+        );
+        let c2 = commit(
+            &repo,
+            &[c1],
+            &[
+                ("src/a.rs", Some(&after)),
+                ("README.md", Some("readme v2\n")),
+            ],
+            2,
+            "c2",
+        );
+        repo.branch("main", &repo.find_commit(c2).unwrap(), true)
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let opts = LoadOptions {
+            all: true,
+            limit: 1000,
+            primary: None,
+            compact: true,
+            stash: false,
+        };
+        let mut app = App::new(repo, opts).unwrap();
+        // Uncolored: these tests don't depend on bat
+        app.bat = None;
+        (dir, app)
+    }
+
+    /// Draws a frame (so the panes have sizes) and returns the screen's rows.
+    fn draw(
+        app: &mut App,
+        term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+    ) -> Vec<String> {
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn f_shows_the_whole_file_with_numbers_marks_and_go_to_line() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = code_app("app-whole-file");
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        assert_eq!(selected(&app), "c2");
+        let files: Vec<&str> = app
+            .detail
+            .as_ref()
+            .unwrap()
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(files, ["README.md", "src/a.rs"]);
+        // The diff of src/a.rs
+        app.focus = Focus::Files;
+        app.file_selected = 1;
+        press(&mut app, KeyCode::Enter);
+        draw(&mut app, &mut term);
+        // The whole file's own keys say where they work
+        press(&mut app, KeyCode::Char('#'));
+        assert_eq!(app.status, "#, : and d work in the whole file (f)");
+
+        // f: the whole file, its first lines on screen where the diff showed them (the
+        // diff's 4 header lines and the hunk header come first, then line 27)
+        assert_eq!(app.diff.as_ref().unwrap().lines[5].text, " line 27");
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.whole_file() && app.focus == Focus::Diff);
+        assert_eq!(app.status, "Install bat for syntax colors (see the README)");
+        assert_eq!(app.diff.as_ref().unwrap().scroll, 27 - 1 - 5);
+        let screen = draw(&mut app, &mut term);
+        assert!(
+            screen
+                .iter()
+                .any(|r| r.contains("src/a.rs  [2/2]  whole file"))
+        );
+        let row = |screen: &[String], text: &str| -> String {
+            screen
+                .iter()
+                .find(|r| r.contains(text))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert!(row(&screen, "line 30 changed").starts_with("│line 30 changed"));
+
+        // # numbers the lines; d marks what the commit changed: line 30 was changed, and
+        // the old line 45 was removed above what is now line 45 ("line 46")
+        press(&mut app, KeyCode::Char('#'));
+        press(&mut app, KeyCode::Char('d'));
+        let screen = draw(&mut app, &mut term);
+        assert!(
+            row(&screen, "line 29").starts_with("│ 29 │ line 29"),
+            "{screen:?}"
+        );
+        assert!(row(&screen, "line 30 changed").starts_with("│ 30 ▌ line 30 changed"));
+        assert!(screen.iter().any(|r| r.contains("whole file · changes")));
+        // Copied text leaves the numbers out
+        let sel = Selection::new(Pane::Diff, (29, 0));
+        assert_eq!(
+            app.selection_row_text(&sel, 29).as_deref(),
+            Some("line 30 changed")
+        );
+
+        // : goes to a line, in the middle of the view
+        press(&mut app, KeyCode::Char(':'));
+        assert!(matches!(app.mode, Mode::Goto));
+        type_text(&mut app, "45");
+        press(&mut app, KeyCode::Enter);
+        let screen = draw(&mut app, &mut term);
+        assert_eq!(app.diff.as_ref().unwrap().scroll, 44 - app.page / 2);
+        assert!(
+            row(&screen, "line 46").starts_with("│ 45 ▔ line 46"),
+            "{screen:?}"
+        );
+        for (text, status) in [
+            ("500", "Line 500 is past the end (last is 59)"),
+            ("0", "Invalid line number: 0"),
+            ("x", "Invalid line number: x"),
+        ] {
+            press(&mut app, KeyCode::Char(':'));
+            type_text(&mut app, text);
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.status, status);
+        }
+
+        // tab: the next file, still whole (and the bat hint isn't repeated)
+        press(&mut app, KeyCode::Tab);
+        assert!(app.whole_file());
+        assert_eq!(app.diff.as_ref().unwrap().file_index, Some(0));
+        let screen = draw(&mut app, &mut term);
+        assert!(
+            row(&screen, "readme v2").contains("  1 ▌ readme v2"),
+            "{screen:?}"
+        );
+        assert!(app.status.is_empty());
+
+        // f again: back to the diff
+        press(&mut app, KeyCode::Char('f'));
+        assert!(!app.whole_file());
+        // The whole commit's diff has no single file to show
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('D'));
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(
+            app.status,
+            "f shows one file whole: pick one with tab first"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bat_colors_the_whole_file_in_the_background() {
+        let (dir, mut app) = code_app("app-bat");
+        app.bat = highlight::find_bat();
+        if app.bat.is_none() {
+            return; // bat isn't installed here
+        }
+        app.focus = Focus::Files;
+        app.file_selected = 1;
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.whole_file() && app.status.is_empty());
+        // Shown uncolored at once, colored once bat is done
+        let colored = |app: &App| {
+            let file = app.diff.as_ref().unwrap().file.as_ref().unwrap();
+            file.lines.iter().any(|l| !l.spans.is_empty())
+        };
+        assert!(!colored(&app));
+        let start = Instant::now();
+        while app.work(Duration::from_millis(1)) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(colored(&app));
+        let file = app.diff.as_ref().unwrap().file.as_ref().unwrap();
+        assert_eq!(file.lines[29].text, "line 30 changed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

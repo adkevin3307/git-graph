@@ -1,6 +1,7 @@
 mod app;
 mod filter;
 mod graph;
+mod highlight;
 mod input;
 mod matcher;
 mod repo;

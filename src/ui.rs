@@ -11,10 +11,10 @@ use ratatui::widgets::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, Focus, Mode, branch_matches};
+use crate::app::{App, FileView, Focus, Mode, branch_matches};
 use crate::graph::Cell;
 use crate::matcher::Matcher;
-use crate::repo::{DiffKind, RefKind};
+use crate::repo::{DiffKind, Mark, RefKind};
 use crate::selection::{self, Pane, PaneLayout};
 
 // Fixed RGB colors (not terminal theme colors, which vary and can be dark,
@@ -39,6 +39,8 @@ const ACCENT: Color = Color::Cyan;
 const DIM: Color = Color::DarkGray;
 const YELLOW: Color = Color::Rgb(204, 178, 85);
 const RED: Color = Color::Rgb(217, 106, 106);
+/// Lines a commit added, in the whole-file view's marks.
+const GREEN: Color = Color::Rgb(102, 187, 102);
 /// Active filters, as in track's and monitor's panel titles.
 const MAGENTA: Color = Color::Rgb(200, 115, 200);
 
@@ -90,6 +92,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Branches { selected } => draw_branches(f, app, *selected),
         Mode::Search => draw_search(f, app),
         Mode::Filter => draw_filter(f, app),
+        Mode::Goto => draw_goto(f, app),
         _ => {}
     }
 }
@@ -492,18 +495,37 @@ fn draw_files(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
 
 fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     let Some(d) = &app.diff else { return };
-    let title = if d.hscroll > 0 {
-        format!("{}  ← col {}", d.title, d.hscroll + 1)
-    } else {
-        d.title.clone()
-    };
+    let mut title = d.title.clone();
+    if let Some(file) = &d.file {
+        title.push_str(if file.before {
+            "  whole file, before this commit"
+        } else {
+            "  whole file"
+        });
+        if app.show_marks && !file.note {
+            title.push_str(" · changes");
+        }
+    }
+    if d.hscroll > 0 {
+        title.push_str(&format!("  ← col {}", d.hscroll + 1));
+    }
     let block = panel(&title, app.focus == Focus::Diff);
     let inner = block.inner(area);
     f.render_widget(block, area);
     app.page = inner.height.max(1) as usize;
     app.diff_area = inner;
+    // A whole file's line numbers and change marks stay left of its text
+    let gutter = match &d.file {
+        Some(file) if !file.note => {
+            gutter_width(file.lines.len(), app.line_numbers, app.show_marks)
+        }
+        _ => 0,
+    };
+    let [numbers, text] =
+        Layout::horizontal([Constraint::Length(gutter as u16), Constraint::Min(1)]).areas(inner);
+    app.diff_text = text;
     // The panel width changes with focus; keep the scroll within the new bounds.
-    let max_h = d.max_width.saturating_sub(inner.width as usize);
+    let max_h = d.width().saturating_sub(text.width as usize);
     let d = match app.diff.as_mut() {
         Some(d) => {
             d.hscroll = d.hscroll.min(max_h);
@@ -511,33 +533,104 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         }
         None => return,
     };
-    let lines: Vec<Line> = d
-        .lines
-        .iter()
-        .skip(d.scroll)
-        .take(inner.height as usize)
-        .map(|l| {
-            let st = match l.kind {
-                DiffKind::Header => Style::new(),
-                DiffKind::Hunk => Style::new().fg(Color::Cyan),
-                DiffKind::Add => Style::new().fg(Color::LightGreen),
-                DiffKind::Del => Style::new().fg(Color::LightRed),
-                DiffKind::Context => Style::new(),
-            };
-            Line::styled(l.text.clone(), st)
-        })
-        .collect();
-    let (row_offset, col_offset, total) = (d.scroll, d.hscroll, d.lines.len());
-    let hscroll = u16::try_from(col_offset).unwrap_or(u16::MAX);
-    f.render_widget(Paragraph::new(lines).scroll((0, hscroll)), inner);
     let height = inner.height as usize;
+    let lines: Vec<Line> = match &d.file {
+        Some(file) => file
+            .lines
+            .iter()
+            .skip(d.scroll)
+            .take(height)
+            .map(|l| {
+                if file.note {
+                    Line::styled(l.text.clone(), Style::new().fg(DIM))
+                } else {
+                    l.styled()
+                }
+            })
+            .collect(),
+        None => d
+            .lines
+            .iter()
+            .skip(d.scroll)
+            .take(height)
+            .map(|l| {
+                let st = match l.kind {
+                    DiffKind::Header => Style::new(),
+                    DiffKind::Hunk => Style::new().fg(Color::Cyan),
+                    DiffKind::Add => Style::new().fg(Color::LightGreen),
+                    DiffKind::Del => Style::new().fg(Color::LightRed),
+                    DiffKind::Context => Style::new(),
+                };
+                Line::styled(l.text.clone(), st)
+            })
+            .collect(),
+    };
+    if let Some(file) = d.file.as_ref().filter(|_| gutter > 0) {
+        let rows = gutter_lines(file, d.scroll, height, app.line_numbers, app.show_marks);
+        f.render_widget(Paragraph::new(rows), numbers);
+    }
+    let (row_offset, col_offset, total) = (d.scroll, d.hscroll, d.rows());
+    let hscroll = u16::try_from(col_offset).unwrap_or(u16::MAX);
+    f.render_widget(Paragraph::new(lines).scroll((0, hscroll)), text);
     draw_scroll(f, area, app.focus == Focus::Diff, row_offset, height, total);
     app.panes.push(PaneLayout {
         pane: Pane::Diff,
-        area: inner,
+        area: text,
         row_offset,
         col_offset,
     });
+}
+
+/// Columns left of a whole file: its line numbers (`#`; at least 3 digits, then ` │ `, as
+/// in track and monitor), or only the change marks (`d`).
+fn gutter_width(lines: usize, numbers: bool, marks: bool) -> usize {
+    if numbers {
+        lines.max(1).to_string().len().max(3) + 3
+    } else if marks {
+        2
+    } else {
+        0
+    }
+}
+
+/// What is left of rows `scroll..` of a whole file: the line number and `│`, or with `d`
+/// what the commit did to the line: `▌` added or changed (green), `▌` removed (red: the
+/// lines of a deleted file), and `▔` / `▁` for lines removed just above / below (red).
+fn gutter_lines(
+    file: &FileView,
+    scroll: usize,
+    height: usize,
+    numbers: bool,
+    marks: bool,
+) -> Vec<Line<'static>> {
+    let digits = file.lines.len().max(1).to_string().len().max(3);
+    let end = (scroll + height).min(file.lines.len());
+    (scroll..end)
+        .map(|i| {
+            let mark = if marks {
+                file.marks.get(i).copied().unwrap_or_default()
+            } else {
+                Mark::None
+            };
+            let (glyph, color) = match mark {
+                Mark::Added => ("▌", GREEN),
+                Mark::Removed => ("▌", RED),
+                Mark::RemovedAbove => ("▔", RED),
+                Mark::RemovedBelow => ("▁", RED),
+                Mark::None if numbers => ("│", DIM),
+                Mark::None => (" ", DIM),
+            };
+            let mut spans = Vec::new();
+            if numbers {
+                spans.push(Span::styled(
+                    format!("{:>digits$} ", i + 1),
+                    Style::new().fg(DIM),
+                ));
+            }
+            spans.push(Span::styled(glyph, Style::new().fg(color)));
+            Line::from(spans)
+        })
+        .collect()
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
@@ -552,11 +645,25 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         _ => {
             // Same order as track and monitor: movement, search, this pane's own
             // keys, back, then help and quit.
-            let keys: &[(&str, &str)] = if app.diff.is_some() && app.focus == Focus::Diff {
+            let keys: &[(&str, &str)] = if app.whole_file() && app.focus == Focus::Diff {
+                &[
+                    ("j/k", "down/up"),
+                    ("g/G", "top/bottom"),
+                    (":", "go to line"),
+                    ("#", "numbers"),
+                    ("d", "changes"),
+                    ("f", "diff"),
+                    ("tab", "next file"),
+                    ("esc", "back"),
+                    ("?", "help"),
+                    ("q", "quit"),
+                ]
+            } else if app.diff.is_some() && app.focus == Focus::Diff {
                 &[
                     ("j/k", "down/up"),
                     ("g/G", "top/bottom"),
                     ("h/l", "left/right"),
+                    ("f", "whole file"),
                     ("tab", "next file"),
                     ("←/→", "panes"),
                     ("esc", "back"),
@@ -590,6 +697,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("j/k", "down/up"),
                     ("g/G", "top/bottom"),
                     ("enter", "open"),
+                    ("f", "whole file"),
                     ("←/→", "panes"),
                     ("esc", "back"),
                     ("?", "help"),
@@ -668,6 +776,10 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("y", "copy the commit hash"),
         ("Diff", ""),
         ("tab / shift-tab", "next / previous file"),
+        ("f", "the whole file at the commit / back to the diff"),
+        ("#", "toggle line numbers (whole file)"),
+        (":", "go to line number (whole file)"),
+        ("d", "mark the commit's changes (whole file)"),
         ("z", "maximize / restore"),
         ("esc", "back to the commits"),
         ("Input box", ""),
@@ -859,6 +971,19 @@ fn draw_search(f: &mut Frame, app: &App) {
         app.editor.cursor(),
         info,
         &[("enter", "search"), ("↑/↓", "history"), ("esc", "cancel")],
+    );
+}
+
+/// The go-to-line box of the whole-file view, the same as track's and monitor's.
+fn draw_goto(f: &mut Frame, app: &App) {
+    draw_input(
+        f,
+        "Go to line",
+        "#",
+        app.editor.text(),
+        app.editor.cursor(),
+        None,
+        &[("enter", "jump"), ("esc", "cancel")],
     );
 }
 

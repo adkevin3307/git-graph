@@ -78,7 +78,47 @@ pub enum DiffKind {
 pub struct DiffLine {
     pub kind: DiffKind,
     pub text: String,
+    /// The line's number in the file after and before the commit (context lines have
+    /// both, added lines only the first, removed lines only the second).
+    pub new_no: Option<u32>,
+    pub old_no: Option<u32>,
 }
+
+/// What a commit did to a line of a file, for the whole-file view (`d` shows it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mark {
+    #[default]
+    None,
+    /// Added or changed.
+    Added,
+    /// Removed: the lines of a file the commit deletes.
+    Removed,
+    /// Lines were removed just above this one.
+    RemovedAbove,
+    /// Lines were removed just below this one, at the end of the file.
+    RemovedBelow,
+}
+
+/// What the whole-file view shows of a file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileContent {
+    Text(String),
+    /// Not shown as text (a binary file, a submodule, a very large file): says why.
+    Note(String),
+}
+
+/// A file as of a commit, for the whole-file view.
+#[derive(Debug)]
+pub struct FileAt {
+    pub content: FileContent,
+    /// The commit deletes the file, so this is the file before it.
+    pub before: bool,
+    /// What the commit did to each line of the text.
+    pub marks: Vec<Mark>,
+}
+
+/// Larger files aren't shown whole.
+pub const MAX_FILE: usize = 16 << 20;
 
 #[derive(Clone)]
 pub struct BranchEntry {
@@ -889,30 +929,36 @@ fn unquote_paths(line: &str) -> String {
     out
 }
 
+/// The diff of one file of a commit against its first parent. Both sides are included so
+/// that a rename shows its content diff.
+fn single_file_diff<'r>(repo: &'r Repository, id: Oid, f: &FileChange) -> Result<git2::Diff<'r>> {
+    let mut opts = DiffOptions::new();
+    opts.pathspec(f.raw_path.as_slice())
+        .disable_pathspec_match(true);
+    if let Some(old) = &f.raw_old_path {
+        opts.pathspec(old.as_slice());
+    }
+    let commit = repo.find_commit(id)?;
+    let parent_tree = commit.parent(0).ok().map(|p| p.tree()).transpose()?;
+    let mut d =
+        repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&commit.tree()?), Some(&mut opts))?;
+    d.find_similar(Some(DiffFindOptions::new().renames(true)))?;
+    Ok(d)
+}
+
 /// Diff of a single file (or the whole commit when `path` is None).
 pub fn file_diff(repo: &Repository, id: Oid, path: Option<&FileChange>) -> Result<Vec<DiffLine>> {
     let diff = match path {
-        Some(f) => {
-            // Include both sides so renames show their content diff.
-            let mut opts = DiffOptions::new();
-            opts.pathspec(f.raw_path.as_slice())
-                .disable_pathspec_match(true);
-            if let Some(old) = &f.raw_old_path {
-                opts.pathspec(old.as_slice());
-            }
-            let commit = repo.find_commit(id)?;
-            let parent_tree = commit.parent(0).ok().map(|p| p.tree()).transpose()?;
-            let mut d = repo.diff_tree_to_tree(
-                parent_tree.as_ref(),
-                Some(&commit.tree()?),
-                Some(&mut opts),
-            )?;
-            d.find_similar(Some(DiffFindOptions::new().renames(true)))?;
-            d
-        }
+        Some(f) => single_file_diff(repo, id, f)?,
         None => diff_for(repo, id, None)?,
     };
     let mut lines = Vec::new();
+    let header = |text| DiffLine {
+        kind: DiffKind::Header,
+        text,
+        new_no: None,
+        old_no: None,
+    };
     diff.print(git2::DiffFormat::Patch, |_, _, line| {
         let content = String::from_utf8_lossy(line.content())
             .trim_end_matches(['\n', '\r'])
@@ -923,27 +969,140 @@ pub fn file_diff(repo: &Repository, id: Oid, path: Option<&FileChange>) -> Resul
             ' ' => (DiffKind::Context, format!(" {content}")),
             'H' => (DiffKind::Hunk, content),
             'F' => {
-                for l in content.lines() {
-                    lines.push(DiffLine {
-                        kind: DiffKind::Header,
-                        text: unquote_paths(l),
-                    });
-                }
+                lines.extend(content.lines().map(|l| header(unquote_paths(l))));
                 return true;
             }
             'B' => (DiffKind::Header, content),
             _ => (DiffKind::Context, content),
         };
-        lines.push(DiffLine { kind, text });
+        lines.push(DiffLine {
+            kind,
+            text,
+            new_no: line.new_lineno(),
+            old_no: line.old_lineno(),
+        });
         true
     })?;
     if lines.is_empty() {
-        lines.push(DiffLine {
-            kind: DiffKind::Header,
-            text: "(no textual changes)".into(),
-        });
+        lines.push(header("(no textual changes)".into()));
     }
     Ok(lines)
+}
+
+/// A file as of a commit, for the whole-file view: its text at the commit (before it,
+/// when the commit deletes the file), and what the commit did to each line.
+pub fn file_at(repo: &Repository, id: Oid, f: &FileChange) -> Result<FileAt> {
+    let diff = single_file_diff(repo, id, f)?;
+    let is_file = |p: Option<&[u8]>| p == Some(f.raw_path.as_slice());
+    let Some(idx) = diff
+        .deltas()
+        .position(|d| is_file(d.new_file().path_bytes()) || is_file(d.old_file().path_bytes()))
+    else {
+        anyhow::bail!("the commit doesn't change {}", f.path);
+    };
+    let delta = diff.get_delta(idx).expect("found above");
+    let before = delta.status() == git2::Delta::Deleted;
+    let side = if before {
+        delta.old_file()
+    } else {
+        delta.new_file()
+    };
+    let note = |text: String| FileAt {
+        content: FileContent::Note(text),
+        before,
+        marks: Vec::new(),
+    };
+    if side.mode() == git2::FileMode::Commit {
+        return Ok(note(format!(
+            "(submodule at {})",
+            &side.id().to_string()[..8]
+        )));
+    }
+    let blob = repo.find_blob(side.id())?;
+    if blob.is_binary() {
+        return Ok(note(format!("(binary file, {})", size_text(blob.size()))));
+    }
+    if blob.size() > MAX_FILE {
+        return Ok(note(format!(
+            "(too large to show: {})",
+            size_text(blob.size())
+        )));
+    }
+    let text = String::from_utf8_lossy(blob.content()).into_owned();
+    let lines = crate::highlight::line_count(&text);
+    let marks = if before {
+        vec![Mark::Removed; lines]
+    } else {
+        changed_lines(&diff, idx, lines)?
+    };
+    Ok(FileAt {
+        content: FileContent::Text(text),
+        before,
+        marks,
+    })
+}
+
+/// What the commit did to each of the `lines` lines of the file after it: the lines it
+/// added or changed, and where it removed lines.
+fn changed_lines(diff: &git2::Diff, idx: usize, lines: usize) -> Result<Vec<Mark>> {
+    let mut marks = vec![Mark::None; lines];
+    let Some(patch) = git2::Patch::from_diff(diff, idx)? else {
+        return Ok(marks);
+    };
+    for h in 0..patch.num_hunks() {
+        let (hunk, count) = patch.hunk(h)?;
+        // The number of the line the next change comes before
+        let mut next = hunk.new_start() as usize;
+        let mut removed = false;
+        for l in 0..count {
+            let line = patch.line_in_hunk(h, l)?;
+            match (line.origin(), line.new_lineno()) {
+                ('+', Some(n)) => {
+                    if let Some(m) = marks.get_mut(n as usize - 1) {
+                        *m = Mark::Added;
+                    }
+                    // Lines removed and added in one place were changed
+                    removed = false;
+                    next = n as usize + 1;
+                }
+                (' ', Some(n)) => {
+                    if std::mem::take(&mut removed) {
+                        mark_removed(&mut marks, next);
+                    }
+                    next = n as usize + 1;
+                }
+                ('-', _) => removed = true,
+                _ => {}
+            }
+        }
+        if removed {
+            mark_removed(&mut marks, next);
+        }
+    }
+    Ok(marks)
+}
+
+/// Marks that lines were removed before line `next` (from 1): on that line, or on the last
+/// line when they were removed at the end of the file.
+fn mark_removed(marks: &mut [Mark], next: usize) {
+    let (i, mark) = if next <= marks.len() {
+        (next.checked_sub(1), Mark::RemovedAbove)
+    } else {
+        (marks.len().checked_sub(1), Mark::RemovedBelow)
+    };
+    if let Some(m) = i.and_then(|i| marks.get_mut(i))
+        && *m == Mark::None
+    {
+        *m = mark;
+    }
+}
+
+fn size_text(bytes: usize) -> String {
+    match bytes {
+        b if b >= 1 << 20 => format!("{:.1} MiB", b as f64 / (1 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.1} KiB", b as f64 / 1024.0),
+        b => format!("{b} bytes"),
+    }
 }
 
 /// Safe checkout (refuses to overwrite local changes). Checks out the local
@@ -1372,5 +1531,86 @@ mod tests {
         let c = name_color("feature/x", Some("main"));
         assert_eq!(c, name_color("feature/x", None));
         assert!((1..graph::PALETTE_SIZE).contains(&c));
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::testing::{commit, scratch_dir};
+    use super::*;
+
+    /// The commit's changed files by path.
+    fn file<'a>(detail: &'a CommitDetail, path: &str) -> &'a FileChange {
+        detail.files.iter().find(|f| f.path == path).unwrap()
+    }
+
+    #[test]
+    fn whole_file_marks_what_the_commit_changed() {
+        let dir = scratch_dir("file-at");
+        let repo = Repository::init(&dir).unwrap();
+        let c1 = commit(
+            &repo,
+            &[],
+            &[
+                ("f.txt", Some("a\nb\nc\nd\ne\nf\ng\n")),
+                ("gone.txt", Some("x\ny\n")),
+                ("bin", Some("\0\u{1}")),
+            ],
+            1,
+            "c1",
+        );
+        // b changed, d removed, "new" added, g removed at the end
+        let c2 = commit(
+            &repo,
+            &[c1],
+            &[
+                ("f.txt", Some("a\nB\nc\ne\nnew\nf\n")),
+                ("gone.txt", None),
+                ("bin", Some("\0\u{2}")),
+            ],
+            2,
+            "c2",
+        );
+        let detail = detail(&repo, c2).unwrap();
+
+        let at = file_at(&repo, c2, file(&detail, "f.txt")).unwrap();
+        assert_eq!(at.content, FileContent::Text("a\nB\nc\ne\nnew\nf\n".into()));
+        assert!(!at.before);
+        use Mark::{Added, Removed, RemovedAbove, RemovedBelow};
+        let none = Mark::None;
+        assert_eq!(
+            at.marks,
+            [none, Added, none, RemovedAbove, Added, RemovedBelow]
+        );
+
+        // A deleted file as it was, every line removed
+        let at = file_at(&repo, c2, file(&detail, "gone.txt")).unwrap();
+        assert_eq!(at.content, FileContent::Text("x\ny\n".into()));
+        assert!(at.before);
+        assert_eq!(at.marks, [Removed, Removed]);
+
+        // A binary file is a note
+        let at = file_at(&repo, c2, file(&detail, "bin")).unwrap();
+        assert_eq!(
+            at.content,
+            FileContent::Note("(binary file, 2 bytes)".into())
+        );
+
+        // The diff lines know their line numbers on both sides
+        let lines = file_diff(&repo, c2, Some(file(&detail, "f.txt"))).unwrap();
+        let numbered: Vec<(Option<u32>, Option<u32>, &str)> = lines
+            .iter()
+            .filter(|l| l.kind != DiffKind::Header && l.kind != DiffKind::Hunk)
+            .map(|l| (l.old_no, l.new_no, l.text.as_str()))
+            .collect();
+        assert_eq!(
+            numbered[..3],
+            [
+                (Some(1), Some(1), " a"),
+                (Some(2), None, "-b"),
+                (None, Some(2), "+B"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
