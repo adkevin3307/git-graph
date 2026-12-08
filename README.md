@@ -495,22 +495,21 @@ screen. `f` in the file list opens the selected file whole directly.
   follow a moment later: about 70 ms for a 1,700-line file. Your bat theme
   (`BAT_THEME` or bat's config file) and syntax mappings apply, and every
   language bat knows is colored, including any you added with
-  `bat cache --build`. The lines `d` shows as removed are colored from the
-  file before the commit, as they were there. Colors are left out without bat
-  and for files over 2 MiB; the footer says once when bat is missing.
+  `bat cache --build`. Colors are left out without bat and for files over
+  2 MiB; the footer says once when bat is missing.
 - **Line numbers** are on from the start, and **`#`** turns them off and on.
   **`:`** goes to a line, as in track and monitor: the line goes to the middle
   of the screen, and the numbers stay on the left when scrolling sideways.
 - **`d`** shows what the commit changed, like a diff with the whole file
-  around it: the lines it removed appear where they were, with a red `▌` and
-  no line number, and a green `▌` marks the lines it added or changed, so a
-  changed line has its old version right above it (as in the figure). Removed
-  lines are dim, with bat's colors like the others (red without them). The
-  title then says `changes`, and `:` still counts only the file's own lines.
+  around it: the lines it removed appear where they were, grayed out, with a
+  red `▌` and no line number, and a green `▌` marks the lines it added or
+  changed, so a changed line has its old version right above it (as in the
+  figure). The title then says `changes`, and `:` still counts only the
+  file's own lines.
 - `#` and `d` stay as you set them for other files and commits, and `tab`
   moves to the next file still showing it whole.
 - **A file the commit deletes** is shown as it was before the commit, and
-  with `d` every line is dim with a red `▌`, as removed. Binary files,
+  with `d` every line is grayed out with a red `▌`, as removed. Binary files,
   submodules and files over 16 MiB show a note instead.
 
 ## Development

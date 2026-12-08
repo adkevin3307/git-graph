@@ -13,7 +13,6 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, FileRow, FileView, Focus, Mode, branch_matches};
 use crate::graph::Cell;
-use crate::highlight::SourceLine;
 use crate::matcher::Matcher;
 use crate::repo::{DiffKind, Mark, RefKind};
 use crate::selection::{self, Pane, PaneLayout};
@@ -42,9 +41,9 @@ const YELLOW: Color = Color::Rgb(204, 178, 85);
 const RED: Color = Color::Rgb(217, 106, 106);
 /// Lines a commit added, in the whole-file view's marks.
 const GREEN: Color = Color::Rgb(102, 187, 102);
-/// The text of lines a commit removed: in the diff, and with `d` in the whole file (dim
-/// there) until bat has colored them.
-const REMOVED: Color = Color::LightRed;
+/// Lines a commit removed, shown with `d` in the whole file: grayed out like secondary
+/// text, readable but behind the file's own lines.
+const GRAYED: Color = Color::Rgb(153, 153, 153);
 /// Active filters, as in track's and monitor's panel titles.
 const MAGENTA: Color = Color::Rgb(200, 115, 200);
 
@@ -545,27 +544,18 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             .iter()
             .map(|l| Line::styled(l.text.clone(), Style::new().fg(DIM)))
             .collect(),
-        // With d, the lines the commit removed are among the others, dim, and colored by
-        // bat like them (red as in the diff until then, or without bat)
-        Some(file) => {
-            let removed = |l: &SourceLine, colored: bool| {
-                let line = if colored {
-                    l.styled()
-                } else {
-                    Line::styled(l.text.clone(), Style::new().fg(REMOVED))
-                };
-                line.patch_style(Modifier::DIM)
-            };
-            (d.scroll..(d.scroll + height).min(file.rows(changes)))
-                .map(|row| match file.row(row, changes) {
-                    FileRow::Line(i) if changes && file.marks.get(i) == Some(&Mark::Removed) => {
-                        removed(&file.lines[i], file.colored)
-                    }
-                    FileRow::Line(i) => file.lines[i].styled(),
-                    FileRow::Removed(j) => removed(&file.removed[j].1, file.removed_colored),
-                })
-                .collect()
-        }
+        // With d, the lines the commit removed are among the others, grayed out
+        Some(file) => (d.scroll..(d.scroll + height).min(file.rows(changes)))
+            .map(|row| match file.row(row, changes) {
+                FileRow::Line(i) if changes && file.marks.get(i) == Some(&Mark::Removed) => {
+                    Line::styled(file.lines[i].text.clone(), Style::new().fg(GRAYED))
+                }
+                FileRow::Line(i) => file.lines[i].styled(),
+                FileRow::Removed(j) => {
+                    Line::styled(file.removed[j].1.text.clone(), Style::new().fg(GRAYED))
+                }
+            })
+            .collect(),
         None => d
             .lines
             .iter()
@@ -576,7 +566,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                     DiffKind::Header => Style::new(),
                     DiffKind::Hunk => Style::new().fg(Color::Cyan),
                     DiffKind::Add => Style::new().fg(Color::LightGreen),
-                    DiffKind::Del => Style::new().fg(REMOVED),
+                    DiffKind::Del => Style::new().fg(Color::LightRed),
                     DiffKind::Context => Style::new(),
                 };
                 Line::styled(l.text.clone(), st)

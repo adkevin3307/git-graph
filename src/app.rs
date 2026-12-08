@@ -14,8 +14,7 @@ use crate::highlight::{self, SourceLine};
 use crate::input::{LineEditor, push_history};
 use crate::matcher::Matcher;
 use crate::repo::{
-    self, CommitDetail, DiffLine, FileAt, FileChange, FileContent, LoadOptions, Mark, RefKind,
-    Snapshot,
+    self, CommitDetail, DiffLine, FileAt, FileContent, LoadOptions, Mark, RefKind, Snapshot,
 };
 use crate::selection::{Pane, PaneLayout, Selection};
 
@@ -112,12 +111,6 @@ pub struct FileView {
     pub note: bool,
     /// The colored lines from bat, while it is still working.
     coloring: Option<Receiver<Vec<SourceLine>>>,
-    /// The lines before the commit colored by bat, while it is still working: with the
-    /// index there of each removed line, to color those.
-    removed_coloring: Option<(Receiver<Vec<SourceLine>>, Vec<usize>)>,
-    /// bat has colored the lines, and the removed lines (until then they are red with `d`).
-    pub colored: bool,
-    pub removed_colored: bool,
 }
 
 /// What a row of a whole file shows.
@@ -481,37 +474,23 @@ impl App {
         let Some(file) = self.diff.as_mut().and_then(|d| d.file.as_mut()) else {
             return false;
         };
-        let mut busy = false;
-        if let Some(colors) = &file.coloring {
-            match colors.try_recv() {
-                Ok(lines) => {
-                    // The same text as shown so far, now with colors
-                    file.lines = lines;
-                    file.colored = true;
-                    file.coloring = None;
-                }
-                Err(TryRecvError::Empty) => busy = true,
-                // bat failed: the file stays uncolored
-                Err(TryRecvError::Disconnected) => file.coloring = None,
+        let Some(colors) = &file.coloring else {
+            return false;
+        };
+        match colors.try_recv() {
+            Ok(lines) => {
+                // The same text as shown so far, now with colors
+                file.lines = lines;
+                file.coloring = None;
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            // bat failed: the file stays uncolored
+            Err(TryRecvError::Disconnected) => {
+                file.coloring = None;
+                false
             }
         }
-        if let Some((colors, old)) = &file.removed_coloring {
-            match colors.try_recv() {
-                Ok(lines) => {
-                    // The removed lines' colors, from the whole text they were in
-                    for ((_, line), &i) in file.removed.iter_mut().zip(old) {
-                        if let Some(colored) = lines.get(i).filter(|l| l.text == line.text) {
-                            *line = colored.clone();
-                        }
-                    }
-                    file.removed_colored = true;
-                    file.removed_coloring = None;
-                }
-                Err(TryRecvError::Empty) => busy = true,
-                Err(TryRecvError::Disconnected) => file.removed_coloring = None,
-            }
-        }
-        busy
     }
 
     /// Scans the changed files of the next commits for at most `budget`.
@@ -1163,7 +1142,7 @@ impl App {
             self.bat_hinted = true;
             self.status = "Install bat for syntax colors (see the README)".into();
         }
-        let view = file_view(at, f, self.bat.as_deref());
+        let view = file_view(at, &f.path, self.bat.as_deref());
         d.scroll = file_scroll_for(&d.lines, d.scroll, &view, changes);
         d.file = Some(view);
     }
@@ -1568,17 +1547,14 @@ fn edit_input(editor: &mut LineEditor, key: KeyEvent) -> bool {
     true
 }
 
-/// A file to show whole: uncolored at first, and colored once bat is done with it. The
-/// lines the commit removed are colored from the text before it, so that they are colored
-/// like the lines around them were.
-fn file_view(at: FileAt, f: &FileChange, bat: Option<&Path>) -> FileView {
-    let colorable = |text: &str| !text.is_empty() && text.len() <= highlight::MAX_COLORED;
+/// A file to show whole: uncolored at first, and colored once bat is done with it.
+fn file_view(at: FileAt, path: &str, bat: Option<&Path>) -> FileView {
     let (lines, note, coloring) = match at.content {
         FileContent::Text(text) => {
             let lines = highlight::plain_lines(&text);
             let coloring = bat
-                .filter(|_| colorable(&text))
-                .map(|bat| highlight::color(bat, &f.path, text));
+                .filter(|_| !lines.is_empty() && text.len() <= highlight::MAX_COLORED)
+                .map(|bat| highlight::color(bat, path, text));
             (lines, false, coloring)
         }
         FileContent::Note(text) => (
@@ -1592,18 +1568,9 @@ fn file_view(at: FileAt, f: &FileChange, bat: Option<&Path>) -> FileView {
     };
     let removed: Vec<(usize, SourceLine)> = at
         .removed
-        .iter()
-        .map(|r| (r.before, highlight::plain_line(&r.text)))
+        .into_iter()
+        .map(|(i, text)| (i, highlight::plain_line(&text)))
         .collect();
-    // A renamed file's old name picks the language its old text is in
-    let old_path = f.old_path.as_deref().unwrap_or(&f.path);
-    let removed_coloring = bat
-        .zip(at.old_text)
-        .filter(|(_, text)| colorable(text))
-        .map(|(bat, text)| {
-            let old = at.removed.iter().map(|r| r.old).collect();
-            (highlight::color(bat, old_path, text), old)
-        });
     FileView {
         max_width: widest(lines.iter()),
         removed_width: widest(removed.iter().map(|(_, l)| l)),
@@ -1613,9 +1580,6 @@ fn file_view(at: FileAt, f: &FileChange, bat: Option<&Path>) -> FileView {
         before: at.before,
         note,
         coloring,
-        removed_coloring,
-        colored: false,
-        removed_colored: false,
     }
 }
 
@@ -1994,17 +1958,10 @@ mod tests {
             .position(|r| r.starts_with("│    ▌ line 30 "))
             .expect("the old line 30");
         assert!(screen[y + 1].starts_with("│ 30 ▌ line 30 changed"));
-        // Red without bat's colors, and dim, unlike the file's own lines
-        let cell = &term.backend().buffer()[(7, y as u16)];
-        assert_eq!(
-            (cell.symbol(), cell.fg),
-            ("l", ratatui::style::Color::LightRed)
-        );
-        let dim = |x: u16, y: usize| {
-            let cell = &term.backend().buffer()[(x, y as u16)];
-            cell.modifier.contains(ratatui::style::Modifier::DIM)
-        };
-        assert!(dim(7, y) && !dim(7, y + 1));
+        // Grayed out, unlike the file's own lines
+        let gray = ratatui::style::Color::Rgb(153, 153, 153);
+        let fg = |y: usize| term.backend().buffer()[(7, y as u16)].fg;
+        assert_eq!((fg(y), fg(y + 1)), (gray, ratatui::style::Color::Reset));
         assert!(screen.iter().any(|r| r.contains("whole file · changes")));
         // Copied text leaves the numbers out, and has the removed lines shown
         let sel = Selection::new(Pane::Diff, (29, 0));
@@ -2092,9 +2049,6 @@ mod tests {
             before: false,
             note: false,
             coloring: None,
-            removed_coloring: None,
-            colored: false,
-            removed_colored: false,
         };
         let shown: Vec<&str> = (0..file.rows(true))
             .map(|r| file.row_text(r, true).unwrap())
@@ -2141,25 +2095,6 @@ mod tests {
         assert!(colored(&app));
         let file = app.diff.as_ref().unwrap().file.as_ref().unwrap();
         assert_eq!(file.lines[29].text, "line 30 changed");
-        // The removed lines too, colored from the text before the commit
-        assert!(file.colored && file.removed_colored);
-        let old = &file.removed[0].1;
-        assert_eq!(old.text, "line 30");
-        let &(at, _, style) = old.spans.first().expect("the old line 30 colored");
-        let fg = style.fg.expect("a color");
-        // d shows them with those colors rather than red
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
-        press(&mut app, KeyCode::Char('d'));
-        let screen = draw(&mut app, &mut term);
-        let y = screen
-            .iter()
-            .position(|r| r.starts_with("│    ▌ line 30 "))
-            .expect("the old line 30");
-        let cell = &term.backend().buffer()[(7 + at as u16, y as u16)];
-        assert_eq!(cell.fg, fg);
-        assert!(cell.modifier.contains(ratatui::style::Modifier::DIM));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
