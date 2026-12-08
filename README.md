@@ -505,13 +505,13 @@ screen. `f` in the file list opens the selected file whole directly.
   around it: the lines it removed appear where they were, with a red `▌` and
   no line number, and a green `▌` marks the lines it added or changed, so a
   changed line has its old version right above it (as in the figure). Removed
-  lines have bat's colors like the others, and are red without them. The title
-  then says `changes`, and `:` still counts only the file's own lines.
+  lines are dim, with bat's colors like the others (red without them). The
+  title then says `changes`, and `:` still counts only the file's own lines.
 - `#` and `d` stay as you set them for other files and commits, and `tab`
   moves to the next file still showing it whole.
 - **A file the commit deletes** is shown as it was before the commit, and
-  with `d` every line has a red `▌`, as removed. Binary files, submodules and
-  files over 16 MiB show a note instead.
+  with `d` every line is dim with a red `▌`, as removed. Binary files,
+  submodules and files over 16 MiB show a note instead.
 
 ## Development
 

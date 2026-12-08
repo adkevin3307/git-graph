@@ -1994,11 +1994,17 @@ mod tests {
             .position(|r| r.starts_with("│    ▌ line 30 "))
             .expect("the old line 30");
         assert!(screen[y + 1].starts_with("│ 30 ▌ line 30 changed"));
+        // Red without bat's colors, and dim, unlike the file's own lines
         let cell = &term.backend().buffer()[(7, y as u16)];
         assert_eq!(
             (cell.symbol(), cell.fg),
             ("l", ratatui::style::Color::LightRed)
         );
+        let dim = |x: u16, y: usize| {
+            let cell = &term.backend().buffer()[(x, y as u16)];
+            cell.modifier.contains(ratatui::style::Modifier::DIM)
+        };
+        assert!(dim(7, y) && !dim(7, y + 1));
         assert!(screen.iter().any(|r| r.contains("whole file · changes")));
         // Copied text leaves the numbers out, and has the removed lines shown
         let sel = Selection::new(Pane::Diff, (29, 0));
@@ -2151,7 +2157,9 @@ mod tests {
             .iter()
             .position(|r| r.starts_with("│    ▌ line 30 "))
             .expect("the old line 30");
-        assert_eq!(term.backend().buffer()[(7 + at as u16, y as u16)].fg, fg);
+        let cell = &term.backend().buffer()[(7 + at as u16, y as u16)];
+        assert_eq!(cell.fg, fg);
+        assert!(cell.modifier.contains(ratatui::style::Modifier::DIM));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
