@@ -121,10 +121,11 @@ directly, or copy it anywhere on your `PATH`:
 cp target/release/git-graph ~/.local/bin/
 ```
 
-libgit2 is compiled into the binary; at runtime it only needs zlib and the C
-library, which practically every Linux system has. A binary built on one
-machine runs on others with the same architecture and the same or a newer
-glibc.
+The `git2` crate links your system's libgit2 when it has a compatible version
+(Arch Linux does), and otherwise compiles its own copy into the binary, which
+then only needs zlib and the C library at runtime. A binary built with the
+system's libgit2 needs that library wherever it runs, and a rebuild when a
+system update moves libgit2 to a new version (`libgit2.so.1.9` to `1.10`).
 
 To build and run in one step from the checkout:
 
