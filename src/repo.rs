@@ -91,12 +91,8 @@ pub enum Mark {
     None,
     /// Added or changed.
     Added,
-    /// Removed: the lines of a file the commit deletes.
+    /// Removed: a line of a file the commit deletes, or one it removed from the file.
     Removed,
-    /// Lines were removed just above this one.
-    RemovedAbove,
-    /// Lines were removed just below this one, at the end of the file.
-    RemovedBelow,
 }
 
 /// What the whole-file view shows of a file.
@@ -115,6 +111,9 @@ pub struct FileAt {
     pub before: bool,
     /// What the commit did to each line of the text.
     pub marks: Vec<Mark>,
+    /// The lines the commit removed from the text, in order, each with the index of the
+    /// line it came before (the number of lines when it was at the end).
+    pub removed: Vec<(usize, String)>,
 }
 
 /// Larger files aren't shown whole.
@@ -1011,6 +1010,7 @@ pub fn file_at(repo: &Repository, id: Oid, f: &FileChange) -> Result<FileAt> {
         content: FileContent::Note(text),
         before,
         marks: Vec::new(),
+        removed: Vec::new(),
     };
     if side.mode() == git2::FileMode::Commit {
         return Ok(note(format!(
@@ -1030,71 +1030,56 @@ pub fn file_at(repo: &Repository, id: Oid, f: &FileChange) -> Result<FileAt> {
     }
     let text = String::from_utf8_lossy(blob.content()).into_owned();
     let lines = crate::highlight::line_count(&text);
-    let marks = if before {
-        vec![Mark::Removed; lines]
-    } else {
-        changed_lines(&diff, idx, lines)?
-    };
-    Ok(FileAt {
+    let mut at = FileAt {
         content: FileContent::Text(text),
         before,
-        marks,
-    })
+        marks: vec![if before { Mark::Removed } else { Mark::None }; lines],
+        removed: Vec::new(),
+    };
+    if !before {
+        add_changes(&diff, idx, &mut at)?;
+    }
+    Ok(at)
 }
 
-/// What the commit did to each of the `lines` lines of the file after it: the lines it
-/// added or changed, and where it removed lines.
-fn changed_lines(diff: &git2::Diff, idx: usize, lines: usize) -> Result<Vec<Mark>> {
-    let mut marks = vec![Mark::None; lines];
+/// What the commit did to the file after it, from its diff: the lines it added or
+/// changed (marked), and the lines it removed, each with the index of the line it came
+/// before (the number of lines at the end of the file).
+fn add_changes(diff: &git2::Diff, idx: usize, at: &mut FileAt) -> Result<()> {
+    let lines = at.marks.len();
     let Some(patch) = git2::Patch::from_diff(diff, idx)? else {
-        return Ok(marks);
+        return Ok(());
     };
     for h in 0..patch.num_hunks() {
         let (hunk, count) = patch.hunk(h)?;
-        // The number of the line the next change comes before
-        let mut next = hunk.new_start() as usize;
-        let mut removed = false;
+        // The index of the line the next change comes before (a hunk without new lines
+        // starts after the line it names)
+        let start = hunk.new_start() as usize;
+        let mut next = if hunk.new_lines() == 0 {
+            start
+        } else {
+            start.saturating_sub(1)
+        };
         for l in 0..count {
             let line = patch.line_in_hunk(h, l)?;
             match (line.origin(), line.new_lineno()) {
                 ('+', Some(n)) => {
-                    if let Some(m) = marks.get_mut(n as usize - 1) {
+                    if let Some(m) = at.marks.get_mut(n as usize - 1) {
                         *m = Mark::Added;
                     }
-                    // Lines removed and added in one place were changed
-                    removed = false;
-                    next = n as usize + 1;
+                    next = n as usize;
                 }
-                (' ', Some(n)) => {
-                    if std::mem::take(&mut removed) {
-                        mark_removed(&mut marks, next);
-                    }
-                    next = n as usize + 1;
+                (' ', Some(n)) => next = n as usize,
+                ('-', _) => {
+                    let text = String::from_utf8_lossy(line.content());
+                    let text = text.strip_suffix('\n').unwrap_or(&text);
+                    at.removed.push((next.min(lines), text.to_string()));
                 }
-                ('-', _) => removed = true,
                 _ => {}
             }
         }
-        if removed {
-            mark_removed(&mut marks, next);
-        }
     }
-    Ok(marks)
-}
-
-/// Marks that lines were removed before line `next` (from 1): on that line, or on the last
-/// line when they were removed at the end of the file.
-fn mark_removed(marks: &mut [Mark], next: usize) {
-    let (i, mark) = if next <= marks.len() {
-        (next.checked_sub(1), Mark::RemovedAbove)
-    } else {
-        (marks.len().checked_sub(1), Mark::RemovedBelow)
-    };
-    if let Some(m) = i.and_then(|i| marks.get_mut(i))
-        && *m == Mark::None
-    {
-        *m = mark;
-    }
+    Ok(())
 }
 
 fn size_text(bytes: usize) -> String {
@@ -1545,7 +1530,7 @@ mod file_tests {
     }
 
     #[test]
-    fn whole_file_marks_what_the_commit_changed() {
+    fn whole_file_knows_what_the_commit_added_and_removed() {
         let dir = scratch_dir("file-at");
         let repo = Repository::init(&dir).unwrap();
         let c1 = commit(
@@ -1555,6 +1540,8 @@ mod file_tests {
                 ("f.txt", Some("a\nb\nc\nd\ne\nf\ng\n")),
                 ("gone.txt", Some("x\ny\n")),
                 ("bin", Some("\0\u{1}")),
+                ("head.txt", Some("a\nb\nc\n")),
+                ("emptied.txt", Some("x\ny\n")),
             ],
             1,
             "c1",
@@ -1567,6 +1554,8 @@ mod file_tests {
                 ("f.txt", Some("a\nB\nc\ne\nnew\nf\n")),
                 ("gone.txt", None),
                 ("bin", Some("\0\u{2}")),
+                ("head.txt", Some("c\n")),
+                ("emptied.txt", Some("")),
             ],
             2,
             "c2",
@@ -1576,18 +1565,33 @@ mod file_tests {
         let at = file_at(&repo, c2, file(&detail, "f.txt")).unwrap();
         assert_eq!(at.content, FileContent::Text("a\nB\nc\ne\nnew\nf\n".into()));
         assert!(!at.before);
-        use Mark::{Added, Removed, RemovedAbove, RemovedBelow};
+        use Mark::{Added, Removed};
         let none = Mark::None;
-        assert_eq!(
-            at.marks,
-            [none, Added, none, RemovedAbove, Added, RemovedBelow]
-        );
+        assert_eq!(at.marks, [none, Added, none, none, Added, none]);
+        // Each removed line with the line it came before: b (changed to B) before B, d
+        // before e, and g after the last line
+        let removed: Vec<(usize, &str)> =
+            at.removed.iter().map(|(i, s)| (*i, s.as_str())).collect();
+        assert_eq!(removed, [(1, "b"), (3, "d"), (6, "g")]);
+        // Lines removed at the top come before the first line; a file left empty has
+        // only removed lines
+        for (path, want) in [
+            ("head.txt", [(0, "a"), (0, "b")]),
+            ("emptied.txt", [(0, "x"), (0, "y")]),
+        ] {
+            let at = file_at(&repo, c2, file(&detail, path)).unwrap();
+            let removed: Vec<(usize, &str)> =
+                at.removed.iter().map(|(i, s)| (*i, s.as_str())).collect();
+            assert_eq!(removed, want, "{path}");
+            assert!(at.marks.iter().all(|&m| m == none));
+        }
 
         // A deleted file as it was, every line removed
         let at = file_at(&repo, c2, file(&detail, "gone.txt")).unwrap();
         assert_eq!(at.content, FileContent::Text("x\ny\n".into()));
         assert!(at.before);
         assert_eq!(at.marks, [Removed, Removed]);
+        assert!(at.removed.is_empty());
 
         // A binary file is a note
         let at = file_at(&repo, c2, file(&detail, "bin")).unwrap();

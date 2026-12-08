@@ -72,33 +72,115 @@ pub struct DiffView {
 }
 
 impl DiffView {
-    /// Rows of what is shown: the whole file or the diff.
-    pub fn rows(&self) -> usize {
+    /// Rows of what is shown: the diff, or the whole file (with the lines the commit
+    /// removed when `changes` is on: `d`).
+    pub fn rows(&self, changes: bool) -> usize {
         self.file
             .as_ref()
-            .map_or(self.lines.len(), |f| f.lines.len())
+            .map_or(self.lines.len(), |f| f.rows(changes))
     }
 
     /// Width of the widest row shown.
-    pub fn width(&self) -> usize {
-        self.file.as_ref().map_or(self.max_width, |f| f.max_width)
+    pub fn width(&self, changes: bool) -> usize {
+        self.file.as_ref().map_or(self.max_width, |f| {
+            if changes {
+                f.max_width.max(f.removed_width)
+            } else {
+                f.max_width
+            }
+        })
     }
 }
 
 /// A file shown whole (`f`): its lines as of the commit, colored by bat when it is
-/// installed, and what the commit did to each of them.
+/// installed, and what the commit did to them.
 pub struct FileView {
     pub lines: Vec<SourceLine>,
     /// What the commit did to each line (`d` shows it).
     pub marks: Vec<Mark>,
+    /// The lines the commit removed, in order, each with the index of the line it came
+    /// before (`lines.len()` at the end); `d` shows them among the others.
+    pub removed: Vec<(usize, SourceLine)>,
     /// Width of the longest line, to bound horizontal scrolling.
     pub max_width: usize,
+    /// Width of the longest removed line.
+    pub removed_width: usize,
     /// The commit deletes the file: it is shown as it was before.
     pub before: bool,
     /// Not text (a binary file, a submodule, a very large file): `lines` says why.
     pub note: bool,
     /// The colored lines from bat, while it is still working.
     coloring: Option<Receiver<Vec<SourceLine>>>,
+}
+
+/// What a row of a whole file shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRow {
+    /// A line of the file (from 0).
+    Line(usize),
+    /// A line the commit removed (an index in `removed`), shown with `d`.
+    Removed(usize),
+}
+
+impl FileView {
+    /// How many rows the file has: its lines, and with `changes` (`d`) the removed ones.
+    pub fn rows(&self, changes: bool) -> usize {
+        self.lines.len() + if changes { self.removed.len() } else { 0 }
+    }
+
+    /// What row `row` shows: a line, or with `changes` a removed line, which comes
+    /// right above the line it came before.
+    pub fn row(&self, row: usize, changes: bool) -> FileRow {
+        if !changes {
+            return FileRow::Line(row);
+        }
+        let above = self.removed_above(row);
+        match self.removed.get(above) {
+            Some(&(at, _)) if above + at == row => FileRow::Removed(above),
+            _ => FileRow::Line(row - above),
+        }
+    }
+
+    /// The row line `i` is on.
+    pub fn row_of_line(&self, i: usize, changes: bool) -> usize {
+        if !changes {
+            return i;
+        }
+        i + self.removed.partition_point(|&(at, _)| at <= i)
+    }
+
+    /// The line on row `row`; for a removed line, the line it came before (the last
+    /// line at the end of the file).
+    pub fn line_of_row(&self, row: usize, changes: bool) -> usize {
+        match self.row(row, changes) {
+            FileRow::Line(i) => i,
+            FileRow::Removed(j) => self.removed[j].0.min(self.lines.len().saturating_sub(1)),
+        }
+    }
+
+    /// How many removed lines are on the rows above `row`.
+    fn removed_above(&self, row: usize) -> usize {
+        // Removed line j is on row j + (the index of the line it came before), and those
+        // rows grow with j
+        let (mut low, mut high) = (0, self.removed.len());
+        while low < high {
+            let mid = (low + high) / 2;
+            if mid + self.removed[mid].0 < row {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+
+    /// The text on row `row`, without line numbers.
+    pub fn row_text(&self, row: usize, changes: bool) -> Option<&str> {
+        match self.row(row, changes) {
+            FileRow::Line(i) => self.lines.get(i).map(|l| l.text.as_str()),
+            FileRow::Removed(j) => self.removed.get(j).map(|(_, l)| l.text.as_str()),
+        }
+    }
 }
 
 pub struct App {
@@ -157,9 +239,10 @@ pub struct App {
     pub diff_text: Rect,
     /// Line numbers in the whole-file view (#), as in track and monitor; on at first.
     pub line_numbers: bool,
-    /// Marks of what the commit changed in the whole-file view (d), like monitor's
-    /// differences; off at first.
-    pub show_marks: bool,
+    /// What the commit changed, in the whole-file view (d), like monitor's differences:
+    /// the lines it removed among the others, and marks on the lines it added or
+    /// changed; off at first.
+    pub show_changes: bool,
     /// bat, which colors files shown whole; without it they are uncolored.
     pub bat: Option<PathBuf>,
     /// Whether the footer has said that colors need bat.
@@ -216,7 +299,7 @@ impl App {
             diff_maximized: false,
             diff_text: Rect::default(),
             line_numbers: true,
-            show_marks: false,
+            show_changes: false,
             bat: highlight::find_bat(),
             bat_hinted: false,
             commit_scroll: 0,
@@ -604,7 +687,7 @@ impl App {
             Pane::Diff => match self.diff.as_ref()? {
                 DiffView {
                     file: Some(file), ..
-                } => file.lines.get(row).map(|l| l.text.clone()),
+                } => file.row_text(row, self.show_changes).map(str::to_string),
                 d => d.lines.get(row).map(|l| l.text.clone()),
             },
             _ => sel.rows.get(&row).cloned(),
@@ -628,11 +711,12 @@ impl App {
     }
 
     fn scroll(&mut self, delta: isize) {
+        let changes = self.show_changes;
         if let Some(d) = &mut self.diff {
             d.scroll = d
                 .scroll
                 .saturating_add_signed(delta)
-                .min(d.rows().saturating_sub(1));
+                .min(d.rows(changes).saturating_sub(1));
         } else {
             self.move_by(delta);
         }
@@ -640,8 +724,9 @@ impl App {
 
     fn hscroll(&mut self, delta: isize) {
         let width = self.diff_text.width as usize;
+        let changes = self.show_changes;
         if let Some(d) = &mut self.diff {
-            let max = d.width().saturating_sub(width);
+            let max = d.width(changes).saturating_sub(width);
             d.hscroll = d.hscroll.saturating_add_signed(delta).min(max);
         }
     }
@@ -896,7 +981,7 @@ impl App {
                 self.editor.clear();
                 return self.mode = Mode::Goto;
             }
-            KeyCode::Char('d') if !ctrl => return self.show_marks = !self.show_marks,
+            KeyCode::Char('d') if !ctrl => return self.toggle_changes(),
             _ => {}
         }
         if self.focus == Focus::Files {
@@ -923,8 +1008,9 @@ impl App {
         }
         let page = self.page as isize;
         let wide = (self.diff_text.width as isize / 2).max(1);
+        let changes = self.show_changes;
         let d = self.diff.as_mut().unwrap();
-        let max = d.rows().saturating_sub(1);
+        let max = d.rows(changes).saturating_sub(1);
         let mut scroll = |delta: isize| d.scroll = d.scroll.saturating_add_signed(delta).min(max);
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => scroll(1),
@@ -1031,10 +1117,10 @@ impl App {
     /// f: the diff's file shown whole, as of the commit, or back to its diff. Either way
     /// the lines that were on screen stay in view.
     fn toggle_file(&mut self) {
-        let page = self.page;
+        let (page, changes) = (self.page, self.show_changes);
         let Some(d) = self.diff.as_mut() else { return };
         if let Some(file) = d.file.take() {
-            d.scroll = diff_scroll_for(&d.lines, d.scroll, file.before, page);
+            d.scroll = diff_scroll_for(&d.lines, d.scroll, &file, changes, page);
             return;
         }
         let file = self
@@ -1057,8 +1143,21 @@ impl App {
             self.status = "Install bat for syntax colors (see the README)".into();
         }
         let view = file_view(at, &f.path, self.bat.as_deref());
-        d.scroll = file_scroll_for(&d.lines, d.scroll, view.before);
+        d.scroll = file_scroll_for(&d.lines, d.scroll, &view, changes);
         d.file = Some(view);
+    }
+
+    /// d: shows the lines the commit removed among the others, with marks on the lines it
+    /// added or changed, or hides them again; the line at the top stays there.
+    fn toggle_changes(&mut self) {
+        let changes = !self.show_changes;
+        if let Some(d) = self.diff.as_mut()
+            && let Some(file) = &d.file
+        {
+            let top = file.line_of_row(d.scroll, self.show_changes);
+            d.scroll = file.row_of_line(top, changes);
+        }
+        self.show_changes = changes;
     }
 
     /// Keys in the go-to-line box (`:` in the whole file), as in track and monitor.
@@ -1086,20 +1185,19 @@ impl App {
     /// Puts line `n` of the whole file in the middle of the view, as `:` does in track
     /// and monitor (near the end, the view stays full).
     fn goto_line(&mut self, n: usize) {
-        let page = self.page;
+        let (page, changes) = (self.page, self.show_changes);
         let Some(d) = self.diff.as_mut() else { return };
-        let total = match &d.file {
-            Some(file) if !file.note => file.lines.len(),
-            Some(_) => 0,
-            None => return,
-        };
+        let Some(file) = &d.file else { return };
+        let total = if file.note { 0 } else { file.lines.len() };
         if n > total {
             self.status = format!("Line {n} is past the end (last is {total})");
             return;
         }
-        d.scroll = (n - 1)
+        // Rows, not lines: with d, removed lines are rows too
+        d.scroll = file
+            .row_of_line(n - 1, changes)
             .saturating_sub(page / 2)
-            .min(total.saturating_sub(page));
+            .min(file.rows(changes).saturating_sub(page));
     }
 
     /// Jump to the merge's second parent; pressing `m` again right after
@@ -1468,20 +1566,30 @@ fn file_view(at: FileAt, path: &str, bat: Option<&Path>) -> FileView {
             None,
         ),
     };
-    // In display columns: CJK text is twice as wide as its characters
-    let max_width = lines
-        .iter()
-        .map(|l| ratatui::text::Line::raw(l.text.as_str()).width())
-        .max()
-        .unwrap_or(0);
+    let removed: Vec<(usize, SourceLine)> = at
+        .removed
+        .into_iter()
+        .map(|(i, text)| (i, highlight::plain_line(&text)))
+        .collect();
     FileView {
+        max_width: widest(lines.iter()),
+        removed_width: widest(removed.iter().map(|(_, l)| l)),
         lines,
         marks: at.marks,
-        max_width,
+        removed,
         before: at.before,
         note,
         coloring,
     }
+}
+
+/// The width of the widest of `lines`, in display columns: CJK text is twice as wide as
+/// its characters.
+fn widest<'a>(lines: impl Iterator<Item = &'a SourceLine>) -> usize {
+    lines
+        .map(|l| ratatui::text::Line::raw(l.text.as_str()).width())
+        .max()
+        .unwrap_or(0)
 }
 
 /// A diff line's number in the file after the commit, or before it.
@@ -1492,25 +1600,38 @@ fn line_no(line: &DiffLine, before: bool) -> Option<usize> {
 
 /// Where the whole file starts, for the diff scrolled to `scroll`: the first diff line on
 /// screen that is in the file stays on its screen row.
-fn file_scroll_for(lines: &[DiffLine], scroll: usize, before: bool) -> usize {
+fn file_scroll_for(lines: &[DiffLine], scroll: usize, file: &FileView, changes: bool) -> usize {
     lines
         .iter()
         .skip(scroll)
         .enumerate()
-        .find_map(|(row, l)| Some(line_no(l, before)?.saturating_sub(1 + row)))
+        .find_map(|(row, l)| {
+            let i = line_no(l, file.before)?.checked_sub(1)?;
+            Some(file.row_of_line(i, changes).saturating_sub(row))
+        })
         .unwrap_or(0)
 }
 
 /// Where the diff starts, for the whole file scrolled to `scroll`: the first diff line at
 /// or below the file's top line, on the row it had in the file (at most a third of `page`
 /// down); past the last change, the end of the diff.
-fn diff_scroll_for(lines: &[DiffLine], scroll: usize, before: bool, page: usize) -> usize {
+fn diff_scroll_for(
+    lines: &[DiffLine],
+    scroll: usize,
+    file: &FileView,
+    changes: bool,
+    page: usize,
+) -> usize {
+    let top = file.line_of_row(scroll, changes);
     lines
         .iter()
         .enumerate()
         .find_map(|(i, l)| {
-            let n = line_no(l, before)?;
-            (n > scroll).then(|| i.saturating_sub((n - 1 - scroll).min(page / 3)))
+            let n = line_no(l, file.before)?;
+            (n > top).then(|| {
+                let row = file.row_of_line(n - 1, changes).saturating_sub(scroll);
+                i.saturating_sub(row.min(page / 3))
+            })
         })
         .unwrap_or_else(|| lines.len().saturating_sub(page))
 }
@@ -1824,34 +1945,46 @@ mod tests {
         assert!(row(&screen, "line 30 changed").starts_with("│line 30 changed"));
         press(&mut app, KeyCode::Char('#'));
 
-        // d marks what the commit changed: line 30 was changed, and the old line 45 was
-        // removed above what is now line 45 ("line 46")
+        // d shows what the commit changed: the old line 30, red and without a number,
+        // right above what it was changed to
         press(&mut app, KeyCode::Char('d'));
         let screen = draw(&mut app, &mut term);
         assert!(
             row(&screen, "line 29").starts_with("│ 29 │ line 29"),
             "{screen:?}"
         );
-        assert!(row(&screen, "line 30 changed").starts_with("│ 30 ▌ line 30 changed"));
-        assert!(screen.iter().any(|r| r.contains("whole file · changes")));
-        // Copied text leaves the numbers out
-        let sel = Selection::new(Pane::Diff, (29, 0));
+        let y = screen
+            .iter()
+            .position(|r| r.starts_with("│    ▌ line 30 "))
+            .expect("the old line 30");
+        assert!(screen[y + 1].starts_with("│ 30 ▌ line 30 changed"));
+        let cell = &term.backend().buffer()[(7, y as u16)];
         assert_eq!(
-            app.selection_row_text(&sel, 29).as_deref(),
+            (cell.symbol(), cell.fg),
+            ("l", ratatui::style::Color::LightRed)
+        );
+        assert!(screen.iter().any(|r| r.contains("whole file · changes")));
+        // Copied text leaves the numbers out, and has the removed lines shown
+        let sel = Selection::new(Pane::Diff, (29, 0));
+        assert_eq!(app.selection_row_text(&sel, 29).as_deref(), Some("line 30"));
+        assert_eq!(
+            app.selection_row_text(&sel, 30).as_deref(),
             Some("line 30 changed")
         );
 
-        // : goes to a line, in the middle of the view
+        // : goes to a line, in the middle of the view; the 2 removed lines above line 45
+        // (the old line 30, and the old line 45 right above it) are rows too
         press(&mut app, KeyCode::Char(':'));
         assert!(matches!(app.mode, Mode::Goto));
         type_text(&mut app, "45");
         press(&mut app, KeyCode::Enter);
         let screen = draw(&mut app, &mut term);
-        assert_eq!(app.diff.as_ref().unwrap().scroll, 44 - app.page / 2);
-        assert!(
-            row(&screen, "line 46").starts_with("│ 45 ▔ line 46"),
-            "{screen:?}"
-        );
+        assert_eq!(app.diff.as_ref().unwrap().scroll, 46 - app.page / 2);
+        let y = screen
+            .iter()
+            .position(|r| r.starts_with("│ 45 │ line 46"))
+            .expect("line 45");
+        assert!(screen[y - 1].starts_with("│    ▌ line 45 "), "{screen:?}");
         for (text, status) in [
             ("500", "Line 500 is past the end (last is 59)"),
             ("0", "Invalid line number: 0"),
@@ -1863,15 +1996,26 @@ mod tests {
             assert_eq!(app.status, status);
         }
 
-        // tab: the next file, still whole (and the bat hint isn't repeated)
+        // d keeps the line at the top: G puts the last line there, on row 60 with the 2
+        // removed lines and on row 58 without them
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.diff.as_ref().unwrap().scroll, 60);
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.diff.as_ref().unwrap().scroll, 58);
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.diff.as_ref().unwrap().scroll, 60);
+
+        // tab: the next file, still whole, its old line above the new one (and the bat
+        // hint isn't repeated)
         press(&mut app, KeyCode::Tab);
         assert!(app.whole_file());
         assert_eq!(app.diff.as_ref().unwrap().file_index, Some(0));
         let screen = draw(&mut app, &mut term);
-        assert!(
-            row(&screen, "readme v2").contains("  1 ▌ readme v2"),
-            "{screen:?}"
-        );
+        let y = screen
+            .iter()
+            .position(|r| r.contains("  1 ▌ readme v2"))
+            .expect("readme v2");
+        assert!(screen[y - 1].contains("    ▌ readme "), "{screen:?}");
         assert!(app.status.is_empty());
 
         // f again: back to the diff
@@ -1886,6 +2030,46 @@ mod tests {
             "f shows one file whole: pick one with tab first"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removed_lines_get_rows_where_they_were() {
+        // a B c e new f, after b was changed to B, d removed, and g removed at the end
+        let file = FileView {
+            lines: ["a", "B", "c", "e", "new", "f"]
+                .into_iter()
+                .map(highlight::plain_line)
+                .collect(),
+            marks: Vec::new(),
+            removed: [(1, "b"), (3, "d"), (6, "g")]
+                .into_iter()
+                .map(|(i, s)| (i, highlight::plain_line(s)))
+                .collect(),
+            max_width: 3,
+            removed_width: 1,
+            before: false,
+            note: false,
+            coloring: None,
+        };
+        let shown: Vec<&str> = (0..file.rows(true))
+            .map(|r| file.row_text(r, true).unwrap())
+            .collect();
+        assert_eq!(shown, ["a", "b", "B", "c", "d", "e", "new", "f", "g"]);
+        assert_eq!(file.row(4, true), FileRow::Removed(1));
+        let rows: Vec<usize> = (0..6).map(|i| file.row_of_line(i, true)).collect();
+        assert_eq!(rows, [0, 2, 3, 5, 6, 7]);
+        // A removed line goes with the line it came before; at the end, the last line
+        let lines: Vec<usize> = (0..9).map(|r| file.line_of_row(r, true)).collect();
+        assert_eq!(lines, [0, 1, 1, 2, 3, 3, 4, 5, 5]);
+        assert_eq!(file.row_text(9, true), None);
+        // Without d, a row is a line
+        assert_eq!(file.rows(false), 6);
+        assert_eq!(file.row(4, false), FileRow::Line(4));
+        assert_eq!(
+            (file.row_of_line(4, false), file.line_of_row(4, false)),
+            (4, 4)
+        );
+        assert_eq!(file.row_text(4, false), Some("new"));
     }
 
     #[test]

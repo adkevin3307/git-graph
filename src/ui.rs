@@ -11,7 +11,7 @@ use ratatui::widgets::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, FileView, Focus, Mode, branch_matches};
+use crate::app::{App, FileRow, FileView, Focus, Mode, branch_matches};
 use crate::graph::Cell;
 use crate::matcher::Matcher;
 use crate::repo::{DiffKind, Mark, RefKind};
@@ -41,6 +41,8 @@ const YELLOW: Color = Color::Rgb(204, 178, 85);
 const RED: Color = Color::Rgb(217, 106, 106);
 /// Lines a commit added, in the whole-file view's marks.
 const GREEN: Color = Color::Rgb(102, 187, 102);
+/// The text of lines a commit removed: in the diff, and with `d` in the whole file.
+const REMOVED: Color = Color::LightRed;
 /// Active filters, as in track's and monitor's panel titles.
 const MAGENTA: Color = Color::Rgb(200, 115, 200);
 
@@ -502,7 +504,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         } else {
             "  whole file"
         });
-        if app.show_marks && !file.note {
+        if app.show_changes && !file.note {
             title.push_str(" · changes");
         }
     }
@@ -517,7 +519,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     // A whole file's line numbers and change marks stay left of its text
     let gutter = match &d.file {
         Some(file) if !file.note => {
-            gutter_width(file.lines.len(), app.line_numbers, app.show_marks)
+            gutter_width(file.lines.len(), app.line_numbers, app.show_changes)
         }
         _ => 0,
     };
@@ -525,7 +527,8 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         Layout::horizontal([Constraint::Length(gutter as u16), Constraint::Min(1)]).areas(inner);
     app.diff_text = text;
     // The panel width changes with focus; keep the scroll within the new bounds.
-    let max_h = d.width().saturating_sub(text.width as usize);
+    let changes = app.show_changes;
+    let max_h = d.width(changes).saturating_sub(text.width as usize);
     let d = match app.diff.as_mut() {
         Some(d) => {
             d.hscroll = d.hscroll.min(max_h);
@@ -535,16 +538,20 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let height = inner.height as usize;
     let lines: Vec<Line> = match &d.file {
-        Some(file) => file
+        Some(file) if file.note => file
             .lines
             .iter()
-            .skip(d.scroll)
-            .take(height)
-            .map(|l| {
-                if file.note {
-                    Line::styled(l.text.clone(), Style::new().fg(DIM))
-                } else {
-                    l.styled()
+            .map(|l| Line::styled(l.text.clone(), Style::new().fg(DIM)))
+            .collect(),
+        // With d, the lines the commit removed are red, as in the diff, among the others
+        Some(file) => (d.scroll..(d.scroll + height).min(file.rows(changes)))
+            .map(|row| match file.row(row, changes) {
+                FileRow::Line(i) if changes && file.marks.get(i) == Some(&Mark::Removed) => {
+                    Line::styled(file.lines[i].text.clone(), Style::new().fg(REMOVED))
+                }
+                FileRow::Line(i) => file.lines[i].styled(),
+                FileRow::Removed(j) => {
+                    Line::styled(file.removed[j].1.text.clone(), Style::new().fg(REMOVED))
                 }
             })
             .collect(),
@@ -558,7 +565,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                     DiffKind::Header => Style::new(),
                     DiffKind::Hunk => Style::new().fg(Color::Cyan),
                     DiffKind::Add => Style::new().fg(Color::LightGreen),
-                    DiffKind::Del => Style::new().fg(Color::LightRed),
+                    DiffKind::Del => Style::new().fg(REMOVED),
                     DiffKind::Context => Style::new(),
                 };
                 Line::styled(l.text.clone(), st)
@@ -566,10 +573,10 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             .collect(),
     };
     if let Some(file) = d.file.as_ref().filter(|_| gutter > 0) {
-        let rows = gutter_lines(file, d.scroll, height, app.line_numbers, app.show_marks);
+        let rows = gutter_lines(file, d.scroll, height, app.line_numbers, changes);
         f.render_widget(Paragraph::new(rows), numbers);
     }
-    let (row_offset, col_offset, total) = (d.scroll, d.hscroll, d.rows());
+    let (row_offset, col_offset, total) = (d.scroll, d.hscroll, d.rows(changes));
     let hscroll = u16::try_from(col_offset).unwrap_or(u16::MAX);
     f.render_widget(Paragraph::new(lines).scroll((0, hscroll)), text);
     draw_scroll(f, area, app.focus == Focus::Diff, row_offset, height, total);
@@ -594,36 +601,37 @@ fn gutter_width(lines: usize, numbers: bool, marks: bool) -> usize {
 }
 
 /// What is left of rows `scroll..` of a whole file: the line number and `│`, or with `d`
-/// what the commit did to the line: `▌` added or changed (green), `▌` removed (red: the
-/// lines of a deleted file), and `▔` / `▁` for lines removed just above / below (red).
+/// what the commit did to the line: `▌` added or changed (green), or removed (red, and
+/// without a number for the removed lines shown among the others).
 fn gutter_lines(
     file: &FileView,
     scroll: usize,
     height: usize,
     numbers: bool,
-    marks: bool,
+    changes: bool,
 ) -> Vec<Line<'static>> {
     let digits = file.lines.len().max(1).to_string().len().max(3);
-    let end = (scroll + height).min(file.lines.len());
+    let end = (scroll + height).min(file.rows(changes));
     (scroll..end)
-        .map(|i| {
-            let mark = if marks {
-                file.marks.get(i).copied().unwrap_or_default()
-            } else {
-                Mark::None
+        .map(|row| {
+            let (number, mark) = match file.row(row, changes) {
+                FileRow::Line(i) if changes => {
+                    (Some(i + 1), file.marks.get(i).copied().unwrap_or_default())
+                }
+                FileRow::Line(i) => (Some(i + 1), Mark::None),
+                FileRow::Removed(_) => (None, Mark::Removed),
             };
             let (glyph, color) = match mark {
                 Mark::Added => ("▌", GREEN),
                 Mark::Removed => ("▌", RED),
-                Mark::RemovedAbove => ("▔", RED),
-                Mark::RemovedBelow => ("▁", RED),
                 Mark::None if numbers => ("│", DIM),
                 Mark::None => (" ", DIM),
             };
             let mut spans = Vec::new();
             if numbers {
+                let number = number.map_or(String::new(), |n| n.to_string());
                 spans.push(Span::styled(
-                    format!("{:>digits$} ", i + 1),
+                    format!("{number:>digits$} "),
                     Style::new().fg(DIM),
                 ));
             }
@@ -779,7 +787,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("f", "the whole file at the commit / back to the diff"),
         ("#", "toggle line numbers (whole file)"),
         (":", "go to line number (whole file)"),
-        ("d", "mark the commit's changes (whole file)"),
+        ("d", "show what the commit changed (whole file)"),
         ("z", "maximize / restore"),
         ("esc", "back to the commits"),
         ("Input box", ""),

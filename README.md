@@ -56,7 +56,8 @@ graph that you can browse, search and diff from the keyboard.
 - **Whole files**: `f` shows the file as it is at that commit instead of its
   diff, with syntax colors from [bat](https://github.com/sharkdp/bat) when it
   is installed, and line numbers (`#` hides them). `:` goes to a line, and `d`
-  marks what the commit changed. See [Whole files](#whole-files).
+  shows what the commit changed, removed lines included. See
+  [Whole files](#whole-files).
 - **Search** across the whole message (subject and body), author, email, hash and branch/tag names in a
   small input box: regex with smart case, matches highlighted and the first
   one selected while you type, `n`/`N` to step through them and `esc` to
@@ -226,7 +227,7 @@ diff follows the file), and scroll the commit details and the diff.
 | `f` | The whole file at the commit / back to the diff (also from the file list) |
 | `#` | Toggle line numbers (whole file) |
 | `:` | Go to line number (whole file) |
-| `d` | Mark the commit's changes (whole file) |
+| `d` | Show what the commit changed, removed lines included (whole file) |
 | `z` | Maximize / restore |
 | `esc` | Back to the commits |
 
@@ -476,11 +477,16 @@ again goes back to the diff. Either way, the lines you were reading stay on
 screen. `f` in the file list opens the selected file whole directly.
 
 ```
-╭ 9348a33e src/app.rs  [2/3]  whole file · changes ─────────────╮
-│ 159 │     filter_history: Vec<String>,                         │
-│ 160 ▌     /// The go-to-line box is open (`:`); `editor` …     │
-│ 161 ▌     pub goto_open: bool,                                 │
-│ 162 │     pub message: Option<String>,                         │
+╭ 9348a33e src/app.rs  [2/3]  whole file · changes ────────────────────╮
+│ 519 │         let ctrl = key.modifiers.contains(KeyModifiers::CONTRO…│
+│ 520 │                                                                │
+│     ▌         // ctrl-c cancels the search and filter boxes (like es…│
+│     ▌         // else, as in track and git-graph.                    │
+│     ▌         if ctrl && key.code == KeyCode::Char('c') && !self.sea…│
+│ 521 ▌         // ctrl-c cancels an input box (like esc) and quits an…│
+│ 522 ▌         // and git-graph.                                      │
+│ 523 ▌         if ctrl && key.code == KeyCode::Char('c') && !self.inp…│
+│ 524 │             self.exit = Some(ExitReason::User);                │
 ```
 
 - **Colors** come from [bat](https://github.com/sharkdp/bat), when it is
@@ -494,15 +500,16 @@ screen. `f` in the file list opens the selected file whole directly.
 - **Line numbers** are on from the start, and **`#`** turns them off and on.
   **`:`** goes to a line, as in track and monitor: the line goes to the middle
   of the screen, and the numbers stay on the left when scrolling sideways.
-- **`d`** marks what the commit changed: `▌` in green beside the lines it
-  added or changed, and in red where it removed lines (`▔` above the line that
-  follows them, `▁` below the last line when they were at the end). The title
-  then says `changes`.
+- **`d`** shows what the commit changed, like a diff with the whole file
+  around it: the lines it removed appear in red where they were, with a red
+  `▌` and no line number, and a green `▌` marks the lines it added or changed,
+  so a changed line has its old version right above it (as in the figure). The
+  title then says `changes`, and `:` still counts only the file's own lines.
 - `#` and `d` stay as you set them for other files and commits, and `tab`
   moves to the next file still showing it whole.
-- **A file the commit deletes** is shown as it was before the commit, every
-  line marked as removed. Binary files, submodules and files over 16 MiB show
-  a note instead.
+- **A file the commit deletes** is shown as it was before the commit, and
+  with `d` every line is red, as removed. Binary files, submodules and files
+  over 16 MiB show a note instead.
 
 ## Development
 

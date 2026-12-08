@@ -64,11 +64,14 @@ pub fn plain_lines(text: &str) -> Vec<SourceLine> {
     text.strip_suffix('\n')
         .unwrap_or(text)
         .split('\n')
-        .map(|raw| {
-            let raw = raw.strip_suffix('\r').unwrap_or(raw);
-            show(raw.chars().map(|c| (c, Style::new())))
-        })
+        .map(plain_line)
         .collect()
+}
+
+/// A line of a file (without its newline), uncolored.
+pub fn plain_line(raw: &str) -> SourceLine {
+    let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    show(raw.chars().map(|c| (c, Style::new())))
 }
 
 /// `bat` on the `PATH`, or `batcat`, as Debian and Ubuntu call it.
