@@ -55,8 +55,8 @@ graph that you can browse, search and diff from the keyboard.
   files.
 - **Whole files**: `f` shows the file as it is at that commit instead of its
   diff, with syntax colors from [bat](https://github.com/sharkdp/bat) when it
-  is installed. `#` numbers the lines, `:` goes to a line, and `d` marks what
-  the commit changed. See [Whole files](#whole-files).
+  is installed, and line numbers (`#` hides them). `:` goes to a line, and `d`
+  marks what the commit changed. See [Whole files](#whole-files).
 - **Search** across the whole message (subject and body), author, email, hash and branch/tag names in a
   small input box: regex with smart case, matches highlighted and the first
   one selected while you type, `n`/`N` to step through them and `esc` to
@@ -491,9 +491,9 @@ screen. `f` in the file list opens the selected file whole directly.
   language bat knows is colored, including any you added with
   `bat cache --build`. Colors are left out without bat and for files over
   2 MiB; the footer says once when bat is missing.
-- **`#`** toggles line numbers and **`:`** goes to a line, as in track and
-  monitor: the line goes to the middle of the screen, and the numbers stay on
-  the left when scrolling sideways.
+- **Line numbers** are on from the start, and **`#`** turns them off and on.
+  **`:`** goes to a line, as in track and monitor: the line goes to the middle
+  of the screen, and the numbers stay on the left when scrolling sideways.
 - **`d`** marks what the commit changed: `▌` in green beside the lines it
   added or changed, and in red where it removed lines (`▔` above the line that
   follows them, `▁` below the last line when they were at the end). The title

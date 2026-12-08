@@ -155,7 +155,7 @@ pub struct App {
     pub diff_maximized: bool,
     /// Where the diff panel's text was drawn (right of the line numbers of a whole file).
     pub diff_text: Rect,
-    /// Line numbers in the whole-file view (#), as in track and monitor.
+    /// Line numbers in the whole-file view (#), as in track and monitor; on at first.
     pub line_numbers: bool,
     /// Marks of what the commit changed in the whole-file view (d), like monitor's
     /// differences; off at first.
@@ -215,7 +215,7 @@ impl App {
             diff_area: Rect::default(),
             diff_maximized: false,
             diff_text: Rect::default(),
-            line_numbers: false,
+            line_numbers: true,
             show_marks: false,
             bat: highlight::find_bat(),
             bat_hinted: false,
@@ -1793,8 +1793,8 @@ mod tests {
         press(&mut app, KeyCode::Char('#'));
         assert_eq!(app.status, "#, : and d work in the whole file (f)");
 
-        // f: the whole file, its first lines on screen where the diff showed them (the
-        // diff's 4 header lines and the hunk header come first, then line 27)
+        // f: the whole file, numbered, its first lines on screen where the diff showed them
+        // (the diff's 4 header lines and the hunk header come first, then line 27)
         assert_eq!(app.diff.as_ref().unwrap().lines[5].text, " line 27");
         press(&mut app, KeyCode::Char('f'));
         assert!(app.whole_file() && app.focus == Focus::Diff);
@@ -1813,11 +1813,19 @@ mod tests {
                 .cloned()
                 .unwrap_or_default()
         };
-        assert!(row(&screen, "line 30 changed").starts_with("│line 30 changed"));
+        assert!(
+            row(&screen, "line 30 changed").starts_with("│ 30 │ line 30 changed"),
+            "{screen:?}"
+        );
 
-        // # numbers the lines; d marks what the commit changed: line 30 was changed, and
-        // the old line 45 was removed above what is now line 45 ("line 46")
+        // # hides the numbers, and shows them again
         press(&mut app, KeyCode::Char('#'));
+        let screen = draw(&mut app, &mut term);
+        assert!(row(&screen, "line 30 changed").starts_with("│line 30 changed"));
+        press(&mut app, KeyCode::Char('#'));
+
+        // d marks what the commit changed: line 30 was changed, and the old line 45 was
+        // removed above what is now line 45 ("line 46")
         press(&mut app, KeyCode::Char('d'));
         let screen = draw(&mut app, &mut term);
         assert!(
