@@ -176,7 +176,8 @@ The focused pane has a highlighted border; `←`/`→` move focus through
 
 Press `?` in the app for this list (`j`/`k` or the wheel scroll it when it
 doesn't fit; any other key closes it). The keys and their wording are the
-same in track, monitor and git-graph (see the shared key guideline below).
+same in track, monitor, git-graph and claude-sessions (see the shared key
+guideline below).
 
 What `j`/`k`, `g`/`G` and paging do depends on the focused pane (`←`/`→`
 move focus): they move the selection in the commit and file lists (a shown
@@ -260,8 +261,8 @@ diff follows the file), and scroll the commit details and the diff.
 
 ### Shared key guideline
 
-`track`, `monitor` and `git-graph` follow one key guideline, so the same
-keys do the same thing in all three:
+`track`, `monitor`, `git-graph` and `claude-sessions` follow one key
+guideline, so the same keys do the same thing in all four:
 
 | Key | Meaning |
 |---|---|
@@ -274,12 +275,12 @@ keys do the same thing in all three:
 | `home`/`end` | Line start / end (not top / bottom) |
 | `:` | Go to line number (track, monitor, and git-graph's whole files) |
 | `/`, `n`/`N` | Search (regex, smart case), next / previous match |
-| `&` | Filter: show only what matches (lines, or in git-graph the commits that change a matching file); `&` again narrows, `!pattern` hides |
+| `&` | Filter: show only what matches (lines; in git-graph the commits that change a matching file, in claude-sessions the sessions); `&` again narrows, `!pattern` hides |
 | `esc` | Hide search highlights, then go back, then remove the newest filter |
 | `w` | Toggle wrap (track, monitor) |
 | `#` | Toggle line numbers (track, monitor, and git-graph's whole files) |
 | `d` | Show what changed: since the previous run (monitor), or what the commit changed (git-graph's whole files) |
-| `r` | Refresh: redraw the screen, and run the command again (monitor) or reload the repository (git-graph) |
+| `r` | Refresh: redraw the screen, and run the command again (monitor), reload the repository (git-graph) or read the sessions again (claude-sessions) |
 | `?` | Help, in the same window everywhere (`j`/`k` or the wheel scroll it; any other key closes it) |
 | `q`, `ctrl-c` | Quit (in an input box, `ctrl-c` cancels it like `esc`) |
 | mouse wheel | Scroll (`ctrl` + wheel: faster) |
@@ -292,7 +293,7 @@ HEAD.
 
 ### Shared search
 
-`/` opens the same small input box near the top of the screen in all three
+`/` opens the same small input box near the top of the screen in all four
 (in the style of snacks.nvim's input):
 
 ```
@@ -312,9 +313,10 @@ HEAD.
   `ctrl-u`/`ctrl-w` delete to the start / the previous word, `↑`/`↓` browse
   earlier searches, and `backspace` on an empty box closes it.
 - `n`/`N` move to the next / previous match. The current match's line is
-  highlighted (in `git-graph` it is the selected commit), and the view only
-  scrolls when the match is off screen, keeping 3 lines of context. Scroll
-  the current match out of view and `n`/`N` start from the screen instead.
+  highlighted (in `git-graph` it is the selected commit, in `claude-sessions`
+  the selected session), and the view only scrolls when the match is off
+  screen, keeping 3 lines of context. Scroll the current match out of view
+  and `n`/`N` start from the screen instead.
 - The main panel's title shows the search and the current match, e.g.
   `/error  3/12`.
 - Matches are highlighted in black on yellow. `esc` hides the highlights but
@@ -328,19 +330,21 @@ HEAD.
 - A filter is a pattern like a search's: a regular expression with smart
   case, matched literally when it is invalid. track and monitor keep the lines
   that match; git-graph keeps the commits that change a file whose path
-  matches.
+  matches; claude-sessions keeps the sessions whose title, first prompt,
+  folder, branch or id matches.
 - Filters stack: each one narrows what the others leave. A pattern starting
   with `!` hides what matches instead (`\!` matches a literal `!`).
 - `enter` on an empty box removes all filters; `esc` removes the newest one,
   after hiding the search highlights and going back.
 - The main panel's title lists the filters and what they leave, e.g.
   `filter: error & !debug  8 of 120 lines`
-  (git-graph: `files: README  75 of 10030 commits`).
+  (git-graph: `files: README  75 of 10030 commits`, claude-sessions:
+  `filter: api  3 of 6 sessions`).
 - The search, `n`/`N` and copying with the mouse work on what the filters leave.
 
 ### Shared screen layout
 
-All three draw the same frame:
+All four draw the same frame:
 
 ```
  tool  what it shows  state · flags that are on              tool-specific info
@@ -540,16 +544,16 @@ graph the TUI shows, including connector rows.
 
 ### Code style
 
-track, monitor and git-graph share one code style, so a change can be
-carried between them:
+track, monitor, git-graph and claude-sessions share one code style, so a
+change can be carried between them:
 
-- `rustfmt.toml` is the same in all three; run `cargo fmt` before committing.
+- `rustfmt.toml` is the same in all four; run `cargo fmt` before committing.
 - `cargo clippy --all-targets` must report nothing, and `cargo test` must pass.
 - `src/input.rs` (line editor and history) and `src/matcher.rs` (smart-case
-  regex search) are identical copies; change them in all three together.
+  regex search) are identical copies; change them in all four together.
 - The same `[profile.release]` (LTO, one codegen unit, stripped) and
   `rust-version = "1.88"`; dependencies are listed alphabetically, with the
   same versions where they overlap.
 - The tools' own versions (`version` in `Cargo.toml`) keep the same major
   and minor numbers; only the patch number may differ. A new minor or major
-  version is released in all three together, each at patch 0.
+  version is released in all four together, each at patch 0.

@@ -1,5 +1,5 @@
 //! Entering and leaving the full-screen UI, and copying through the terminal. The same
-//! file in track, monitor and git-graph.
+//! file in track, monitor, git-graph and claude-sessions.
 //!
 //! [`enter`] switches to raw mode on the alternate screen, hides the cursor and captures
 //! the mouse; with `--no-mouse` it asks for alternate scroll mode instead. [`restore`]

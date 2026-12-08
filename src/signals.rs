@@ -1,7 +1,7 @@
 //! Termination signals sent from outside (`kill`, `timeout`, closing the terminal or the
 //! tmux pane). Instead of dying with the terminal still in raw mode (and, in monitor, its
-//! command still running), the program cleans up first. The same file in track, monitor and
-//! git-graph.
+//! command still running), the program cleans up first. The same file in track, monitor,
+//! git-graph and claude-sessions.
 //!
 //! A thread waits for the signals. On SIGTERM, SIGINT or SIGQUIT the main loop sees
 //! [`Signals::received`] and quits through its normal cleanup; if it hasn't within a moment

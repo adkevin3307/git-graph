@@ -1,4 +1,4 @@
-# Shared by track, monitor and git-graph: keep this file the same in all three.
+# Shared by track, monitor, git-graph and claude-sessions: keep this file the same in all four.
 edition = "2024"
 style_edition = "2024"
 max_width = 100
