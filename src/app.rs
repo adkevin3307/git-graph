@@ -198,6 +198,13 @@ pub struct App {
     pub matches: Vec<usize>,
     /// Esc hides the search highlights (like vim's :noh); n / N show them again.
     pub search_hidden: bool,
+    /// The searches in the panes beside the commit list: the commit's details, its
+    /// files, and the diff or whole file (`/` searches the pane that has focus).
+    pub detail_search: Option<PaneSearch>,
+    pub files_search: Option<PaneSearch>,
+    pub diff_search: Option<PaneSearch>,
+    /// The pane the search box searches: the one that had focus when it opened.
+    pub search_pane: Focus,
     /// What is typed in the search box, and earlier searches.
     pub editor: LineEditor,
     search_history: Vec<String>,
@@ -284,6 +291,10 @@ impl App {
             search: None,
             matches: Vec::new(),
             search_hidden: false,
+            detail_search: None,
+            files_search: None,
+            diff_search: None,
+            search_pane: Focus::Graph,
             editor: LineEditor::default(),
             search_history: Vec::new(),
             search_origin: None,
@@ -894,10 +905,15 @@ impl App {
                     self.focus = Focus::Diff;
                 }
             }
-            // Esc first hides the search highlights (n / N show them again), then goes
-            // back to the commits, then removes the newest file filter.
-            KeyCode::Esc if self.search.is_some() && !self.search_hidden => {
+            // Esc first hides the search highlights of the pane that has focus (n / N show
+            // them again), then goes back to the commits, then removes the newest file filter.
+            KeyCode::Esc
+                if self.focus == Focus::Graph && self.search.is_some() && !self.search_hidden =>
+            {
                 self.search_hidden = true
+            }
+            KeyCode::Esc if self.pane_search(self.focus).is_some_and(|s| !s.hidden) => {
+                self.hide_pane_search(self.focus)
             }
             KeyCode::Esc if self.focus != Focus::Graph => self.focus = Focus::Graph,
             KeyCode::Esc => {
@@ -912,20 +928,9 @@ impl App {
                     self.focus = Focus::Diff;
                 }
             }
-            KeyCode::Char('/') => {
-                self.search_origin = Some(SearchOrigin {
-                    selected: self.selected,
-                    offset: self.offset,
-                    focus: self.focus,
-                    search: self.search.clone(),
-                    matches: self.matches.clone(),
-                    hidden: self.search_hidden,
-                });
-                self.editor.clear();
-                self.mode = Mode::Search;
-            }
-            KeyCode::Char('n') => self.next_match(true, false),
-            KeyCode::Char('N') => self.next_match(false, false),
+            KeyCode::Char('/') => self.open_search(),
+            KeyCode::Char('n') => self.search_next(true),
+            KeyCode::Char('N') => self.search_next(false),
             // The file filter box; changed files are scanned while it is open
             KeyCode::Char('&') => {
                 self.editor.clear();
@@ -965,7 +970,16 @@ impl App {
             }
             KeyCode::Right => return self.focus_right(),
             KeyCode::Left => return self.focus_left(),
+            // Esc first hides the search highlights of the pane that has focus
+            KeyCode::Esc if self.pane_search(self.focus).is_some_and(|s| !s.hidden) => {
+                return self.hide_pane_search(self.focus);
+            }
             KeyCode::Esc => return self.close_diff(),
+            // The search is in the pane that has focus: the diff, the file list or the
+            // commit's details
+            KeyCode::Char('/') => return self.open_search(),
+            KeyCode::Char('n') => return self.search_next(true),
+            KeyCode::Char('N') => return self.search_next(false),
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('c') if ctrl => self.quit = true,
             KeyCode::Char('?') => self.mode = Mode::Help { scroll: 0 },
@@ -1349,6 +1363,22 @@ impl App {
                 let text = self.editor.text().to_string();
                 push_history(&mut self.search_history, text.trim());
                 self.mode = Mode::Normal;
+                if self.search_pane != Focus::Graph {
+                    let pane = self.search_pane;
+                    if text.trim().is_empty() {
+                        // An empty search clears it.
+                        if let Some(at) = self.search_origin.as_ref().map(|o| o.pane_at) {
+                            self.set_pane_at(pane, at);
+                        }
+                        if let Some(slot) = self.pane_search_mut(pane) {
+                            *slot = None;
+                        }
+                    } else if let Some(s) = self.pane_search(pane).filter(|s| s.rows.is_empty()) {
+                        self.status = format!("Pattern not found: {}", s.matcher.label());
+                    }
+                    self.search_origin = None;
+                    return;
+                }
                 if text.trim().is_empty() {
                     // An empty search clears it.
                     self.restore_origin();
@@ -1459,6 +1489,9 @@ impl App {
     /// Search while typing: highlight the matches and select the first one at or
     /// after the commit selected when the search started (wrapping around).
     fn preview_search(&mut self) {
+        if self.search_pane != Focus::Graph {
+            return self.preview_pane_search();
+        }
         self.restore_origin();
         self.search = Matcher::new(self.editor.text(), false);
         self.search_hidden = false;
@@ -1485,6 +1518,9 @@ impl App {
     }
 
     fn cancel_search(&mut self) {
+        if self.search_pane != Focus::Graph {
+            return self.cancel_pane_search();
+        }
         self.restore_origin();
         if let Some(o) = self.search_origin.take() {
             self.search = o.search;
@@ -1528,6 +1564,383 @@ impl App {
         self.focus = Focus::Graph;
         self.search_hidden = false;
         self.select(target);
+    }
+
+    /// `/`: the search box, for the pane that has focus.
+    fn open_search(&mut self) {
+        self.search_pane = self.focus;
+        self.search_origin = Some(SearchOrigin {
+            selected: self.selected,
+            offset: self.offset,
+            focus: self.focus,
+            search: self.search.clone(),
+            matches: self.matches.clone(),
+            hidden: self.search_hidden,
+            pane_search: self.pane_search(self.focus).cloned(),
+            pane_at: self.pane_at(self.focus),
+        });
+        self.editor.clear();
+        self.mode = Mode::Search;
+    }
+
+    /// n / N: the next or previous match in the pane that has focus.
+    fn search_next(&mut self, forward: bool) {
+        match self.focus {
+            Focus::Graph => self.next_match(forward, false),
+            pane => self.pane_jump(
+                pane,
+                if forward {
+                    PaneJump::Next
+                } else {
+                    PaneJump::Prev
+                },
+            ),
+        }
+    }
+
+    /// The search in `pane`, one of those beside the commit list.
+    pub fn pane_search(&self, pane: Focus) -> Option<&PaneSearch> {
+        match pane {
+            Focus::Commit => self.detail_search.as_ref(),
+            Focus::Files => self.files_search.as_ref(),
+            Focus::Diff => self.diff_search.as_ref(),
+            Focus::Graph => None,
+        }
+    }
+
+    fn pane_search_mut(&mut self, pane: Focus) -> Option<&mut Option<PaneSearch>> {
+        match pane {
+            Focus::Commit => Some(&mut self.detail_search),
+            Focus::Files => Some(&mut self.files_search),
+            Focus::Diff => Some(&mut self.diff_search),
+            Focus::Graph => None,
+        }
+    }
+
+    /// What `pane` shows, a row per line: the commit's details (wrapped when drawn), its
+    /// files, or the diff or whole file (with `d`, the lines the commit removed too).
+    pub fn pane_text(&self, pane: Focus) -> Vec<String> {
+        match pane {
+            Focus::Commit => crate::ui::commit_lines(self).iter().map(plain).collect(),
+            Focus::Files => self
+                .detail
+                .as_ref()
+                .map_or_else(Vec::new, |d| d.files.iter().map(file_row_text).collect()),
+            Focus::Diff => {
+                let Some(d) = &self.diff else {
+                    return Vec::new();
+                };
+                let changes = self.show_changes;
+                match &d.file {
+                    Some(file) if file.note => file.lines.iter().map(|l| l.text.clone()).collect(),
+                    Some(file) => (0..file.rows(changes))
+                        .map(|row| match file.row(row, changes) {
+                            FileRow::Line(i) => file.lines[i].text.clone(),
+                            FileRow::Removed(j) => file.removed[j].1.text.clone(),
+                        })
+                        .collect(),
+                    None => d.lines.iter().map(|l| l.text.clone()).collect(),
+                }
+            }
+            Focus::Graph => Vec::new(),
+        }
+    }
+
+    /// What `pane` shows, cheap to tell apart: while it is the same, so are the rows.
+    fn pane_key(&self, pane: Focus) -> String {
+        match (pane, &self.diff) {
+            // A diff or file never changes: which one it is, and how it is shown
+            (Focus::Diff, Some(d)) => format!(
+                "{}\n{}\n{}\n{}",
+                d.title,
+                d.file.is_some(),
+                self.show_changes,
+                d.rows(self.show_changes)
+            ),
+            // A few short lines: the text itself
+            _ => self.pane_text(pane).join("\n"),
+        }
+    }
+
+    /// Finds the matches in `pane` again once it shows something else than they were
+    /// found in (another commit or file, the whole file, `d`, `r`).
+    pub fn sync_pane_search(&mut self, pane: Focus) {
+        if self.pane_search(pane).is_none() {
+            return;
+        }
+        let key = self.pane_key(pane);
+        if self.pane_search(pane).is_some_and(|s| s.key == key) {
+            return;
+        }
+        let text = self.pane_text(pane);
+        if let Some(Some(s)) = self.pane_search_mut(pane) {
+            s.rows = matching_rows(&s.matcher, &text);
+            s.current = None;
+            s.key = key;
+        }
+    }
+
+    /// Where `pane` is: its scroll, or the file list's selected file.
+    fn pane_at(&self, pane: Focus) -> usize {
+        match pane {
+            Focus::Commit => self.commit_scroll as usize,
+            Focus::Files => self.file_selected,
+            Focus::Diff => self.diff.as_ref().map_or(0, |d| d.scroll),
+            Focus::Graph => 0,
+        }
+    }
+
+    fn set_pane_at(&mut self, pane: Focus, at: usize) {
+        match pane {
+            Focus::Commit => self.commit_scroll = u16::try_from(at).unwrap_or(u16::MAX),
+            Focus::Files => self.select_file(at),
+            Focus::Diff => {
+                if let Some(d) = &mut self.diff {
+                    d.scroll = at;
+                }
+            }
+            Focus::Graph => {}
+        }
+    }
+
+    /// Selects file `i` of the list, opening its diff when one is open.
+    fn select_file(&mut self, i: usize) {
+        if self.diff.is_some() {
+            self.goto_diff_file(i);
+        } else {
+            self.file_selected = i;
+        }
+    }
+
+    /// The commit's details: the first wrapped row of each line, how many rows it takes,
+    /// and how many rows the pane shows.
+    fn detail_rows(&self) -> (Vec<(usize, usize)>, usize) {
+        let width = self.commit_area.width.saturating_sub(2);
+        let lines = crate::ui::commit_lines(self);
+        let height = self.commit_area.height.saturating_sub(2) as usize;
+        (crate::ui::wrapped_rows(&lines, width), height.max(1))
+    }
+
+    /// The row of the commit's details (wrapped) that holds the first match of its search
+    /// in `line`: in a long line, not its first row.
+    fn detail_match_row(&self, line: usize) -> Option<usize> {
+        let lines = crate::ui::commit_lines(self);
+        let width = self.commit_area.width.saturating_sub(2);
+        let (start, _) = *crate::ui::wrapped_rows(&lines, width).get(line)?;
+        let text = plain(lines.get(line)?);
+        let Some(m) = self
+            .detail_search
+            .as_ref()
+            .and_then(|s| s.matcher.find_ranges(&text).into_iter().next())
+        else {
+            return Some(start);
+        };
+        // Up to the end of the word the match ends in: wrapped alone, it breaks where it
+        // does in the whole line
+        let end = text[m.end..]
+            .find(char::is_whitespace)
+            .map_or(text.len(), |i| m.end + i);
+        let prefix = ratatui::text::Line::raw(text[..end].to_string());
+        let rows = crate::ui::wrapped_rows(&[prefix], width)[0].1;
+        Some(start + rows - 1)
+    }
+
+    /// The current match of the search in `pane`, while it is on screen: n and N go on
+    /// from it. Scrolled away, they start from the screen instead. In the file list it is
+    /// the selected file, when that matches.
+    pub fn pane_cursor(&self, pane: Focus) -> Option<usize> {
+        let s = self.pane_search(pane)?;
+        match pane {
+            Focus::Files => s.rows.binary_search(&self.file_selected).ok(),
+            Focus::Diff => {
+                let d = self.diff.as_ref()?;
+                let height = (self.diff_text.height as usize).max(1);
+                let i = s.current?;
+                let row = *s.rows.get(i)?;
+                (row >= d.scroll && row < d.scroll + height).then_some(i)
+            }
+            Focus::Commit => {
+                let (_, height) = self.detail_rows();
+                let i = s.current?;
+                let at = self.detail_match_row(*s.rows.get(i)?)?;
+                let top = self.commit_scroll as usize;
+                (at >= top && at < top + height).then_some(i)
+            }
+            Focus::Graph => None,
+        }
+    }
+
+    /// Moves to a match of the search in `pane` and shows it: the first one from where
+    /// the pane was when the search box opened, or the next / previous one.
+    fn pane_jump(&mut self, pane: Focus, jump: PaneJump) {
+        self.sync_pane_search(pane);
+        let Some(s) = self.pane_search(pane) else {
+            self.status = "No active search (press / to search)".into();
+            return;
+        };
+        if s.rows.is_empty() {
+            if !matches!(jump, PaneJump::First) {
+                self.status = format!("Pattern not found: {}", s.matcher.label());
+            }
+            return;
+        }
+        let rows = s.rows.clone();
+        let n = rows.len();
+        // Rows on screen: where n / N start when the current match isn't
+        let (top, bottom) = match pane {
+            Focus::Files => (self.file_selected, self.file_selected + 1),
+            Focus::Diff => {
+                let at = self.diff.as_ref().map_or(0, |d| d.scroll);
+                (at, at + (self.diff_text.height as usize).max(1))
+            }
+            _ => {
+                // The lines whose first row is on screen
+                let (wrapped, height) = self.detail_rows();
+                let at = self.commit_scroll as usize;
+                let top = wrapped.iter().position(|&(s, _)| s >= at).unwrap_or(0);
+                let bottom = wrapped
+                    .iter()
+                    .position(|&(s, _)| s >= at + height)
+                    .unwrap_or(wrapped.len());
+                (top, bottom)
+            }
+        };
+        let cursor = self.pane_cursor(pane);
+        let target = match jump {
+            PaneJump::First => {
+                let from = self
+                    .search_origin
+                    .as_ref()
+                    .map_or(top, |o| self.origin_row(pane, o.pane_at));
+                rows.iter().position(|&r| r >= from).unwrap_or(0)
+            }
+            PaneJump::Next => {
+                let next = match (pane, cursor) {
+                    (Focus::Files, _) => rows.iter().position(|&r| r > self.file_selected),
+                    (_, Some(i)) => Some(i + 1).filter(|&i| i < n),
+                    (_, None) => rows.iter().position(|&r| r >= top),
+                };
+                next.unwrap_or_else(|| {
+                    self.status = "Search hit BOTTOM, continuing at TOP".into();
+                    0
+                })
+            }
+            PaneJump::Prev => {
+                let prev = match (pane, cursor) {
+                    (Focus::Files, _) => rows.iter().rposition(|&r| r < self.file_selected),
+                    (_, Some(i)) => i.checked_sub(1),
+                    (_, None) => rows.iter().rposition(|&r| r < bottom),
+                };
+                prev.unwrap_or_else(|| {
+                    self.status = "Search hit TOP, continuing at BOTTOM".into();
+                    n - 1
+                })
+            }
+        };
+        if let Some(Some(s)) = self.pane_search_mut(pane) {
+            s.current = Some(target);
+            s.hidden = false;
+        }
+        self.reveal_pane_row(pane, rows[target]);
+    }
+
+    /// The row of `pane` that the search box started from, given where the pane was.
+    fn origin_row(&self, pane: Focus, at: usize) -> usize {
+        match pane {
+            // The first line whose first row was on screen
+            Focus::Commit => {
+                let (wrapped, _) = self.detail_rows();
+                wrapped.iter().position(|&(s, _)| s >= at).unwrap_or(0)
+            }
+            _ => at,
+        }
+    }
+
+    /// Scrolls `pane` only as far as needed to show `row` with a few rows around it, the
+    /// way track shows its search matches; in the file list, selects it.
+    fn reveal_pane_row(&mut self, pane: Focus, row: usize) {
+        let (start, rows, top, height, max) = match pane {
+            Focus::Files => return self.select_file(row),
+            Focus::Diff => {
+                let Some(d) = &self.diff else { return };
+                let total = d.rows(self.show_changes);
+                let height = (self.diff_text.height as usize).max(1);
+                (row, 1, d.scroll, height, total.saturating_sub(1))
+            }
+            // In a long line, the wrapped row its match is on
+            Focus::Commit => {
+                let (_, height) = self.detail_rows();
+                let Some(at) = self.detail_match_row(row) else {
+                    return;
+                };
+                let max = self.commit_max as usize;
+                (at, 1, self.commit_scroll as usize, height, max)
+            }
+            Focus::Graph => return,
+        };
+        let margin = 3.min(height / 4);
+        let fits = start >= top + margin && start + rows + margin <= top + height;
+        if fits {
+            return;
+        }
+        let at = if start < top + margin || rows + 2 * margin > height {
+            start.saturating_sub(margin)
+        } else {
+            (start + rows + margin).saturating_sub(height)
+        };
+        self.set_pane_at(pane, at.min(max));
+    }
+
+    /// Esc: hides the highlights of the search in `pane` (n / N show them again).
+    fn hide_pane_search(&mut self, pane: Focus) {
+        if let Some(Some(s)) = self.pane_search_mut(pane) {
+            s.hidden = true;
+        }
+    }
+
+    /// Search while typing in a pane beside the commit list: highlight the matches and
+    /// show the first one from where the pane was when the search box opened.
+    fn preview_pane_search(&mut self) {
+        let pane = self.search_pane;
+        let origin = self.search_origin.as_ref().map(|o| o.pane_at);
+        // Back to where the pane was (the file list only moves to a match: selecting a
+        // file opens its diff when one is open)
+        if let Some(at) = origin
+            && pane != Focus::Files
+        {
+            self.set_pane_at(pane, at);
+        }
+        let search = Matcher::new(self.editor.text(), false).map(|matcher| PaneSearch {
+            matcher,
+            rows: Vec::new(),
+            current: None,
+            hidden: false,
+            key: String::new(),
+        });
+        if let Some(slot) = self.pane_search_mut(pane) {
+            *slot = search;
+        }
+        self.sync_pane_search(pane);
+        if self.pane_search(pane).is_some_and(|s| !s.rows.is_empty()) {
+            self.pane_jump(pane, PaneJump::First);
+        } else if let Some(at) = origin
+            && pane == Focus::Files
+            && at != self.file_selected
+        {
+            self.select_file(at);
+        }
+    }
+
+    /// Back to the pane and its search as they were before the search box opened.
+    fn cancel_pane_search(&mut self) {
+        let pane = self.search_pane;
+        if let Some(o) = self.search_origin.take() {
+            self.set_pane_at(pane, o.pane_at);
+            if let Some(slot) = self.pane_search_mut(pane) {
+                *slot = o.pane_search;
+            }
+        }
+        self.mode = Mode::Normal;
     }
 }
 
@@ -1649,6 +2062,60 @@ struct SearchOrigin {
     search: Option<Matcher>,
     matches: Vec<usize>,
     hidden: bool,
+    /// For a pane beside the commit list: its search, and where it was (its scroll, or
+    /// the file list's selected file).
+    pane_search: Option<PaneSearch>,
+    pane_at: usize,
+}
+
+/// A search in a pane beside the commit list (`/` while it has focus): the pattern, the
+/// rows of the pane's text that match it, and the current one.
+#[derive(Clone)]
+pub struct PaneSearch {
+    pub matcher: Matcher,
+    /// The rows that match, in order.
+    pub rows: Vec<usize>,
+    /// The current match: an index in `rows`.
+    pub current: Option<usize>,
+    /// Esc hid the highlights; n / N show them again.
+    pub hidden: bool,
+    /// What `rows` were found in: once the pane shows something else, they are found again.
+    key: String,
+}
+
+/// Where n / N go in a pane beside the commit list.
+#[derive(Clone, Copy)]
+enum PaneJump {
+    /// The first match from where the pane was when the search box opened (a new search).
+    First,
+    Next,
+    Prev,
+}
+
+/// The rows of `text` that `matcher` matches.
+fn matching_rows(matcher: &Matcher, text: &[String]) -> Vec<usize> {
+    text.iter()
+        .enumerate()
+        .filter(|(_, t)| matcher.is_match(t))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The text of a line, without its styles.
+fn plain(line: &ratatui::text::Line) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+/// A changed file as the file list shows it.
+pub fn file_row_text(fc: &repo::FileChange) -> String {
+    let old = fc
+        .old_path
+        .as_ref()
+        .map_or(String::new(), |o| format!("{o} → "));
+    format!(
+        "{} {old}{} +{} -{}",
+        fc.status, fc.path, fc.added, fc.removed
+    )
 }
 
 /// Commits whose message, author, email, hash or ref names match the search,
@@ -1773,16 +2240,18 @@ mod tests {
         add_filter(&mut app, "!notes");
         assert_eq!(summaries(&app), ["Merge branch 'feature'", "f2", "c1"]);
 
-        // esc: search highlights first, then back to the commits, then the newest filter
+        // esc: the focused pane's search highlights first, then back to the commits, then
+        // the newest filter. The file list has no search of its own here, so esc goes back
+        // to the commits, and then hides their search's highlights.
         press(&mut app, KeyCode::Char('/'));
         // Anchored: "f2" alone also matches inside commit hashes
         type_text(&mut app, "^f2$");
         press(&mut app, KeyCode::Enter);
         app.focus = Focus::Files;
         press(&mut app, KeyCode::Esc);
-        assert!(app.search_hidden && app.filters.len() == 2);
+        assert!(app.focus == Focus::Graph && !app.search_hidden && app.filters.len() == 2);
         press(&mut app, KeyCode::Esc);
-        assert!(app.focus == Focus::Graph && app.filters.len() == 2);
+        assert!(app.search_hidden && app.filters.len() == 2);
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.status, "Filter removed: !notes");
         assert_eq!(app.snap.commits.len(), 4);
@@ -2100,6 +2569,253 @@ mod tests {
         assert!(colored(&app));
         let file = app.diff.as_ref().unwrap().file.as_ref().unwrap();
         assert_eq!(file.lines[29].text, "line 30 changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slash_searches_the_diff_and_the_whole_file_it_is_in() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = code_app("app-search-diff");
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        // The diff of src/a.rs, focused
+        app.focus = Focus::Files;
+        app.file_selected = 1;
+        press(&mut app, KeyCode::Enter);
+        assert!(app.focus == Focus::Diff);
+        draw(&mut app, &mut term);
+        let title = |app: &mut App, term: &mut Terminal<TestBackend>| -> String {
+            let screen = draw(app, term);
+            screen
+                .iter()
+                .find(|r| r.contains("src/a.rs"))
+                .cloned()
+                .unwrap_or_default()
+        };
+
+        // / searches the diff, not the commits
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "changed");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.search.is_none());
+        let s = app.diff_search.as_ref().unwrap();
+        assert_eq!(s.rows.len(), 1);
+        let row = s.rows[0];
+        assert_eq!(app.pane_text(Focus::Diff)[row], "+line 30 changed");
+        assert!(title(&mut app, &mut term).contains("/changed  1/1"));
+
+        // The whole file (f): the same search, found again in what is shown
+        press(&mut app, KeyCode::Char('f'));
+        draw(&mut app, &mut term);
+        assert_eq!(app.diff_search.as_ref().unwrap().rows, [29]);
+        // n and N go round the matches, from the screen once the current one is away
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "line 5");
+        press(&mut app, KeyCode::Enter);
+        let rows = app.diff_search.as_ref().unwrap().rows.clone();
+        assert_eq!(rows.len(), 11); // line 5, line 50 ... line 59
+        // The first match from where the file was: line 50 (line 5 is above it)
+        assert_eq!(app.pane_cursor(Focus::Diff), Some(1));
+        draw(&mut app, &mut term);
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.pane_cursor(Focus::Diff), Some(2));
+        let d = app.diff.as_ref().unwrap();
+        // Shown with 3 rows below it at least
+        assert!(d.scroll <= rows[2] && rows[2] + 3 < d.scroll + app.diff_text.height as usize);
+        press(&mut app, KeyCode::Char('N'));
+        press(&mut app, KeyCode::Char('N'));
+        assert_eq!(app.pane_cursor(Focus::Diff), Some(0));
+        assert!(app.status.is_empty());
+        press(&mut app, KeyCode::Char('N'));
+        assert_eq!(app.status, "Search hit TOP, continuing at BOTTOM");
+        assert_eq!(app.pane_cursor(Focus::Diff), Some(10));
+        assert!(title(&mut app, &mut term).contains("/line 5  11/11"));
+
+        // d shows the removed line 45: a search finds it then
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "line 45");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.status, "Pattern not found: line 45");
+        press(&mut app, KeyCode::Char('d'));
+        draw(&mut app, &mut term);
+        assert_eq!(app.diff_search.as_ref().unwrap().rows.len(), 1);
+
+        // esc in the box goes back to where the file was, with the search before it
+        let at = app.diff.as_ref().unwrap().scroll;
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "line 2");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.diff.as_ref().unwrap().scroll, at);
+        assert_eq!(app.diff_search.as_ref().unwrap().matcher.label(), "line 45");
+
+        // r reads the repository again: the same file, the same matches
+        let rows = app.diff_search.as_ref().unwrap().rows.clone();
+        press(&mut app, KeyCode::Char('r'));
+        draw(&mut app, &mut term);
+        assert_eq!(app.diff_search.as_ref().unwrap().rows, rows);
+        // tab: the next file (README.md, whole too), searched again
+        press(&mut app, KeyCode::Tab);
+        draw(&mut app, &mut term);
+        assert!(app.diff.as_ref().unwrap().title.contains("README.md"));
+        assert!(app.diff_search.as_ref().unwrap().rows.is_empty());
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "readme");
+        press(&mut app, KeyCode::Enter);
+        // With d still on, the old line the commit removed shows too
+        assert_eq!(app.pane_text(Focus::Diff), ["readme", "readme v2"]);
+        assert_eq!(app.diff_search.as_ref().unwrap().rows, [0, 1]);
+
+        // esc hides the highlights first, then closes the diff
+        press(&mut app, KeyCode::Esc);
+        assert!(app.diff.is_some() && app.diff_search.as_ref().unwrap().hidden);
+        let screen = draw(&mut app, &mut term);
+        assert!(
+            screen.iter().any(|r| r.contains("/readme  hidden")),
+            "{screen:?}"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(app.diff.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slash_searches_the_details_and_the_file_list_when_they_have_focus() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = code_app("app-search-panes");
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        draw(&mut app, &mut term);
+        // The details: the message line, not the commit list
+        app.focus = Focus::Commit;
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "^c2$");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.search.is_none());
+        let s = app.detail_search.as_ref().unwrap();
+        assert_eq!(s.rows.len(), 1);
+        assert_eq!(app.pane_text(Focus::Commit)[s.rows[0]], "c2");
+        let screen = draw(&mut app, &mut term);
+        assert!(
+            screen.iter().any(|r| r.contains("/^c2$  1/1")),
+            "{screen:?}"
+        );
+        // Another commit: found again in its details
+        app.focus = Focus::Graph;
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(selected(&app), "c1");
+        let screen = draw(&mut app, &mut term);
+        assert!(
+            screen.iter().any(|r| r.contains("/^c2$  no match")),
+            "{screen:?}"
+        );
+        assert!(app.detail_search.as_ref().unwrap().rows.is_empty());
+        press(&mut app, KeyCode::Char('k'));
+
+        // The file list: the selection moves to the matching file
+        app.focus = Focus::Files;
+        app.file_selected = 0;
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, r"a\.rs");
+        assert_eq!(app.file_selected, 1);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.pane_cursor(Focus::Files), Some(0));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.status, "Search hit BOTTOM, continuing at TOP");
+        assert_eq!(app.file_selected, 1);
+        // esc in the box puts the selection back
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "README");
+        assert_eq!(app.file_selected, 0);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.file_selected, 1);
+        // The commit list keeps its own search
+        app.focus = Focus::Graph;
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "^c1$");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(selected(&app), "c1");
+        assert_eq!(app.files_search.as_ref().unwrap().matcher.label(), r"a\.rs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn searched_panes_draw_at_any_size() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = code_app("app-search-sizes");
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        draw(&mut app, &mut term);
+        // A search in the details, in the file list and in the whole file
+        for (focus, pattern) in [(Focus::Commit, "c"), (Focus::Files, "a")] {
+            app.focus = focus;
+            press(&mut app, KeyCode::Char('/'));
+            type_text(&mut app, pattern);
+            press(&mut app, KeyCode::Enter);
+        }
+        app.file_selected = 1;
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "line");
+        for (w, h) in [
+            (1, 1),
+            (2, 3),
+            (10, 4),
+            (40, 6),
+            (80, 24),
+            (200, 50),
+            (3, 60),
+        ] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            // The search box open, then the search kept
+            draw(&mut app, &mut term);
+            if matches!(app.mode, Mode::Search) {
+                press(&mut app, KeyCode::Enter);
+            }
+            draw(&mut app, &mut term);
+            press(&mut app, KeyCode::Char('n'));
+            draw(&mut app, &mut term);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_match_deep_in_a_long_wrapped_line_of_the_details_is_shown() {
+        use crate::repo::testing::{commit, scratch_dir};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let dir = scratch_dir("app-search-wrap");
+        let repo = Repository::init(&dir).unwrap();
+        // One paragraph that wraps to many more rows than the pane has
+        let body: String = (0..150).map(|i| format!("word{i} ")).collect();
+        let message = format!("summary\n\n{body}needle at the end\n");
+        let c = commit(&repo, &[], &[("a", Some("a\n"))], 1, &message);
+        repo.branch("main", &repo.find_commit(c).unwrap(), true)
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let opts = LoadOptions {
+            all: true,
+            limit: 1000,
+            primary: None,
+            compact: true,
+            stash: false,
+        };
+        let mut app = App::new(repo, opts).unwrap();
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        draw(&mut app, &mut term);
+        app.focus = Focus::Commit;
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "needle");
+        press(&mut app, KeyCode::Enter);
+        let screen = draw(&mut app, &mut term);
+        assert!(screen.iter().any(|r| r.contains("needle")), "{screen:?}");
+        assert_eq!(app.pane_cursor(Focus::Commit), Some(0));
+        // From the top again, n finds it the same way
+        app.commit_scroll = 0;
+        draw(&mut app, &mut term);
+        press(&mut app, KeyCode::Char('n'));
+        let screen = draw(&mut app, &mut term);
+        assert!(screen.iter().any(|r| r.contains("needle")), "{screen:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -46,6 +46,9 @@ const GREEN: Color = Color::Rgb(102, 187, 102);
 const GRAYED: Color = Color::Rgb(153, 153, 153);
 /// Active filters, as in track's and monitor's panel titles.
 const MAGENTA: Color = Color::Rgb(200, 115, 200);
+/// The selected row (the commit list's, the focused file list's) and the current search
+/// match's rows, as in track.
+const SELECTED_BG: Color = Color::Rgb(45, 55, 75);
 
 fn color(i: usize) -> Color {
     PALETTE[i % PALETTE.len()]
@@ -299,7 +302,7 @@ fn draw_graph(f: &mut Frame, app: &mut App, area: Rect) {
         let mut line = Line::from(spans);
         if selected {
             let bg = if app.focus == Focus::Graph {
-                Color::Rgb(45, 55, 75)
+                SELECTED_BG
             } else {
                 Color::Rgb(35, 38, 45)
             };
@@ -369,10 +372,58 @@ fn draw_side(f: &mut Frame, app: &mut App, area: Rect, wide: bool) {
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(area)
     };
 
-    let Some(c) = app.snap.commits.get(app.selected) else {
+    if app.snap.commits.get(app.selected).is_none() {
         f.render_widget(panel("Commit", false), info);
         f.render_widget(panel("Files", false), files);
         return;
+    }
+    let mut lines = commit_lines(app);
+    // The search in the details (/ while they have focus): its matches, and the rows of
+    // the current one's line once wrapped
+    app.commit_area = info;
+    app.sync_pane_search(Focus::Commit);
+    let (search, current) = pane_marks(app, Focus::Commit);
+    if let Some(m) = &search {
+        for line in &mut lines {
+            *line = highlight_line(std::mem::take(line), m);
+        }
+    }
+    let current = current.and_then(|i| {
+        wrapped_rows(&lines, info.width.saturating_sub(2))
+            .get(i)
+            .copied()
+    });
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    // Scroll limit from the wrapped height (long messages wrap), so G reaches the end
+    // and nothing scrolls past it
+    let rows = text.line_count(info.width.saturating_sub(2));
+    let rows = u16::try_from(rows).unwrap_or(u16::MAX);
+    app.commit_max = rows.saturating_sub(info.height.saturating_sub(2));
+    app.commit_scroll = app.commit_scroll.min(app.commit_max);
+    let mut block = panel("Commit", app.focus == Focus::Commit);
+    if let Some(title) = pane_search_title(app, Focus::Commit) {
+        block = block.title(title);
+    }
+    // Painted first, so the text and its match highlights go on top
+    if let Some((start, rows)) = current {
+        let inner = info.inner(Margin::new(1, 1));
+        paint_rows(f, inner, app.commit_scroll as usize, start..start + rows);
+    }
+    f.render_widget(text.scroll((app.commit_scroll, 0)).block(block), info);
+    app.panes.push(PaneLayout {
+        pane: Pane::Commit,
+        area: info.inner(Margin::new(1, 1)),
+        row_offset: app.commit_scroll as usize,
+        col_offset: 0,
+    });
+
+    draw_files(f, app, files, app.focus == Focus::Files);
+}
+
+/// The selected commit's details, a line each, as the Commit pane shows them (wrapped).
+pub fn commit_lines(app: &App) -> Vec<Line<'static>> {
+    let Some(c) = app.snap.commits.get(app.selected) else {
+        return Vec::new();
     };
     let mut lines = vec![
         Line::from(vec![
@@ -447,31 +498,14 @@ fn draw_side(f: &mut Frame, app: &mut App, area: Rect, wide: bool) {
             lines.push(Line::raw(l.to_string()));
         }
     }
-    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-    // Scroll limit from the wrapped height (long messages wrap), so G reaches the end
-    // and nothing scrolls past it
-    let rows = text.line_count(info.width.saturating_sub(2));
-    let rows = u16::try_from(rows).unwrap_or(u16::MAX);
-    app.commit_max = rows.saturating_sub(info.height.saturating_sub(2));
-    app.commit_scroll = app.commit_scroll.min(app.commit_max);
-    f.render_widget(
-        text.scroll((app.commit_scroll, 0))
-            .block(panel("Commit", app.focus == Focus::Commit)),
-        info,
-    );
-    app.commit_area = info;
-    app.panes.push(PaneLayout {
-        pane: Pane::Commit,
-        area: info.inner(Margin::new(1, 1)),
-        row_offset: app.commit_scroll as usize,
-        col_offset: 0,
-    });
-
-    draw_files(f, app, files, app.focus == Focus::Files);
+    lines
 }
 
 /// Changed-files list for the selected commit (side pane and diff view).
 fn draw_files(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
+    // The search in the list (/ while it has focus); its current match is the selected file
+    app.sync_pane_search(Focus::Files);
+    let (search, _) = pane_marks(app, Focus::Files);
     let Some(d) = &app.detail else {
         f.render_widget(panel("Files", focused), area);
         return;
@@ -504,13 +538,21 @@ fn draw_files(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
                 format!(" -{}", fc.removed),
                 Style::new().fg(Color::Red),
             ));
-            ListItem::new(Line::from(spans))
+            let line = Line::from(spans);
+            ListItem::new(match &search {
+                Some(m) => highlight_line(line, m),
+                None => line,
+            })
         })
         .collect();
+    let mut block = panel(&title, focused);
+    if let Some(title) = pane_search_title(app, Focus::Files) {
+        block = block.title(title);
+    }
     let list = List::new(items)
-        .block(panel(&title, focused))
+        .block(block)
         .highlight_style(Style::new().bg(if focused {
-            Color::Rgb(45, 55, 75)
+            SELECTED_BG
         } else {
             Color::Rgb(35, 38, 45)
         }))
@@ -538,6 +580,9 @@ fn draw_files(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
 }
 
 fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
+    // The search in the diff or whole file (/ while it has focus)
+    app.sync_pane_search(Focus::Diff);
+    let (search, current) = pane_marks(app, Focus::Diff);
     let Some(d) = &app.diff else { return };
     let mut title = d.title.clone();
     if let Some(file) = &d.file {
@@ -553,7 +598,10 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     if d.hscroll > 0 {
         title.push_str(&format!("  ← col {}", d.hscroll + 1));
     }
-    let block = panel(&title, app.focus == Focus::Diff);
+    let mut block = panel(&title, app.focus == Focus::Diff);
+    if let Some(title) = pane_search_title(app, Focus::Diff) {
+        block = block.title(title);
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     app.page = inner.height.max(1) as usize;
@@ -619,6 +667,14 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         f.render_widget(Paragraph::new(rows), numbers);
     }
     let (row_offset, col_offset, total) = (d.scroll, d.hscroll, d.rows(changes));
+    let lines: Vec<Line> = match &search {
+        Some(m) => lines.into_iter().map(|l| highlight_line(l, m)).collect(),
+        None => lines,
+    };
+    // The current match's row, painted first so the text goes on top
+    if let Some(row) = current {
+        paint_rows(f, text, row_offset, row..row + 1);
+    }
     let hscroll = u16::try_from(col_offset).unwrap_or(u16::MAX);
     f.render_widget(Paragraph::new(lines).scroll((0, hscroll)), text);
     draw_scroll(f, area, app.focus == Focus::Diff, row_offset, height, total);
@@ -699,6 +755,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 &[
                     ("j/k", "down/up"),
                     ("g/G", "top/bottom"),
+                    ("/", "search"),
+                    ("n/N", "next/prev"),
                     (":", "go to line"),
                     ("#", "numbers"),
                     ("d", "changes"),
@@ -712,6 +770,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 &[
                     ("j/k", "down/up"),
                     ("g/G", "top/bottom"),
+                    ("/", "search"),
+                    ("n/N", "next/prev"),
                     ("h/l", "left/right"),
                     ("f", "whole file"),
                     ("tab", "next file"),
@@ -721,10 +781,11 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("q", "quit"),
                 ]
             } else if app.focus == Focus::Commit && app.diff.is_some() {
-                // Next to an open diff, search isn't available (it works on the list)
                 &[
                     ("j/k", "down/up"),
                     ("g/G", "top/bottom"),
+                    ("/", "search"),
+                    ("n/N", "next/prev"),
                     ("←/→", "panes"),
                     ("esc", "back"),
                     ("?", "help"),
@@ -746,6 +807,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 &[
                     ("j/k", "down/up"),
                     ("g/G", "top/bottom"),
+                    ("/", "search"),
+                    ("n/N", "next/prev"),
                     ("enter", "open"),
                     ("f", "whole file"),
                     ("←/→", "panes"),
@@ -803,9 +866,10 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("Search & filter", ""),
         (
             "/",
-            "search (regex, smart case; message, author, hash, refs)",
+            "search what the focused pane shows (regex, smart case)",
         ),
-        ("n/N", "next / previous match"),
+        ("", "commits: their message, author, hash and refs"),
+        ("n/N", "next / previous match in the pane with focus"),
         ("&", "filter: only commits that change a matching file"),
         (
             "& !pattern",
@@ -831,7 +895,10 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         (":", "go to line number (whole file)"),
         ("d", "show what the commit changed (whole file)"),
         ("z", "maximize / restore"),
-        ("esc", "back to the commits"),
+        (
+            "esc",
+            "hide its search highlights, then back to the commits",
+        ),
         ("Input box", ""),
         ("←/→ home/end ctrl-a/e", "move the cursor"),
         ("ctrl-u / ctrl-w", "delete to start / previous word"),
@@ -998,7 +1065,7 @@ fn draw_branches(f: &mut Frame, app: &App, selected: usize) {
                 .border_type(BorderType::Rounded)
                 .border_style(Style::new().fg(DIM)),
         )
-        .highlight_style(Style::new().bg(Color::Rgb(45, 55, 75)))
+        .highlight_style(Style::new().bg(SELECTED_BG))
         .highlight_symbol("▶ ");
     let mut state =
         ListState::default().with_selected(if idx.is_empty() { None } else { Some(selected) });
@@ -1008,7 +1075,12 @@ fn draw_branches(f: &mut Frame, app: &App, selected: usize) {
 
 /// The search box, the same as in track and monitor.
 fn draw_search(f: &mut Frame, app: &App) {
-    let info = (!app.editor.text().is_empty()).then(|| match app.matches.len() {
+    // The matches in the pane it searches
+    let found = match app.search_pane {
+        Focus::Graph => app.matches.len(),
+        pane => app.pane_search(pane).map_or(0, |s| s.rows.len()),
+    };
+    let info = (!app.editor.text().is_empty()).then(|| match found {
         0 => Span::styled("no match", Style::new().fg(RED)),
         1 => Span::styled("1 match", Style::new().fg(DIM)),
         n => Span::styled(format!("{n} matches"), Style::new().fg(DIM)),
@@ -1222,6 +1294,120 @@ fn highlight(text: &str, search: Option<&Matcher>, base: Style) -> Vec<Span<'sta
     }
     spans.push(Span::styled(text[pos..].to_string(), base));
     spans
+}
+
+/// Highlights every match of `matcher` in `line`, keeping its colors (bat's in whole
+/// files), like track's search highlights. Matching runs on the line's whole text, so a
+/// match may cross colors.
+fn highlight_line(line: Line<'static>, matcher: &Matcher) -> Line<'static> {
+    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let ranges = matcher.find_ranges(&plain);
+    if ranges.is_empty() {
+        return line;
+    }
+    let found = Style::new().fg(Color::Black).bg(Color::Yellow);
+    let mut spans = Vec::with_capacity(line.spans.len() + ranges.len() * 2);
+    let mut range = 0;
+    let mut span_start = 0;
+    for span in &line.spans {
+        let text = span.content.as_ref();
+        let span_end = span_start + text.len();
+        let mut pos = span_start;
+        while pos < span_end {
+            while range < ranges.len() && ranges[range].end <= pos {
+                range += 1;
+            }
+            let (end, lit) = match ranges.get(range) {
+                Some(r) if r.start <= pos => (r.end.min(span_end), true),
+                Some(r) => (r.start.min(span_end), false),
+                None => (span_end, false),
+            };
+            let style = if lit {
+                span.style.patch(found)
+            } else {
+                span.style
+            };
+            spans.push(Span::styled(
+                text[pos - span_start..end - span_start].to_string(),
+                style,
+            ));
+            pos = end;
+        }
+        span_start = span_end;
+    }
+    Line::from(spans).style(line.style)
+}
+
+/// The first row of each of `lines` once wrapped to `width` columns, and how many rows
+/// it takes (an empty line takes one).
+pub fn wrapped_rows(lines: &[Line<'static>], width: u16) -> Vec<(usize, usize)> {
+    let mut at = 0;
+    lines
+        .iter()
+        .map(|l| {
+            let rows = Paragraph::new(l.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(width.max(1))
+                .max(1);
+            let row = (at, rows);
+            at += rows;
+            row
+        })
+        .collect()
+}
+
+/// The search of a pane beside the commit list, for the right of its title: like the
+/// commit list's (see [`search_title`]), while its search box isn't open.
+fn pane_search_title(app: &App, pane: Focus) -> Option<Line<'static>> {
+    if matches!(app.mode, Mode::Search) && app.search_pane == pane {
+        return None;
+    }
+    let search = app.pane_search(pane)?;
+    let count = match (app.pane_cursor(pane), search.rows.len()) {
+        _ if search.hidden => "hidden".to_string(),
+        (_, 0) => "no match".to_string(),
+        (Some(i), n) => format!("{}/{n}", i + 1),
+        (None, 1) => "1 match".to_string(),
+        (None, n) => format!("{n} matches"),
+    };
+    let style = if search.hidden { DIM } else { YELLOW };
+    Some(
+        Line::from(vec![
+            Span::styled(
+                format!(" /{}", search.matcher.label()),
+                Style::new().fg(style),
+            ),
+            Span::styled(format!("  {count} "), Style::new().fg(DIM)),
+        ])
+        .right_aligned(),
+    )
+}
+
+/// The rows of `pane`'s text that its search highlights (none once esc hid it), and the
+/// current match's row.
+fn pane_marks(app: &App, pane: Focus) -> (Option<Matcher>, Option<usize>) {
+    match app.pane_search(pane).filter(|s| !s.hidden) {
+        Some(s) => (
+            Some(s.matcher.clone()),
+            app.pane_cursor(pane).and_then(|i| s.rows.get(i).copied()),
+        ),
+        None => (None, None),
+    }
+}
+
+/// Paints `rows` (rows of a pane's text, scrolled by `scroll`) across `area`, the pane's
+/// inside: the current search match, like the commit list's selected commit.
+fn paint_rows(f: &mut Frame, area: Rect, scroll: usize, rows: std::ops::Range<usize>) {
+    for row in rows {
+        if row < scroll || row >= scroll + area.height as usize {
+            continue;
+        }
+        let y = area.y + (row - scroll) as u16;
+        f.buffer_mut().set_style(
+            Rect::new(area.x, y, area.width, 1),
+            Style::new().bg(SELECTED_BG),
+        );
+    }
 }
 
 fn short_path(p: &str) -> String {

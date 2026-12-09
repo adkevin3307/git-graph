@@ -58,10 +58,12 @@ graph that you can browse, search and diff from the keyboard.
   is installed, and line numbers (`#` hides them). `:` goes to a line, and `d`
   shows what the commit changed, removed lines included. See
   [Whole files](#whole-files).
-- **Search** across the whole message (subject and body), author, email, hash and branch/tag names in a
-  small input box: regex with smart case, matches highlighted and the first
-  one selected while you type, `n`/`N` to step through them and `esc` to
-  hide the highlights. See [Shared search](#shared-search).
+- **Search** what the focused pane shows, in a small input box: the commits
+  by whole message (subject and body), author, email, hash and branch/tag
+  names, or the commit's details, its files, the diff or the whole file.
+  Regex with smart case, matches highlighted and the first one shown while
+  you type, `n`/`N` to step through them and `esc` to hide the highlights.
+  See [Shared search](#shared-search).
 - **Filter by file**: `&` shows only the commits that change a file whose
   path matches (regex, smart case), with the graph drawn again over just
   those commits, like `git log -- <path>`. See
@@ -206,12 +208,12 @@ diff follows the file), and scroll the commit details and the diff.
 
 | Key | Action |
 |---|---|
-| `/` | Search (regex, smart case; whole message, author, email, hash, refs) |
+| `/` | Search the focused pane (regex, smart case): the commits by whole message, author, email, hash, refs; or the details, files, diff or whole file |
 | `n`/`N` | Next / previous match |
 | `&` | Add a file filter: only commits that change a matching file (filters stack) |
 | `&` then `!pattern` | Add a file filter: hide commits that change only matching files |
 | `&` then `enter` (empty) | Remove all filters |
-| `esc` | Hide search highlights, then back to the commits, then remove the last filter |
+| `esc` | Hide the focused pane's search highlights, then back to the commits, then remove the last filter |
 
 **Commits**
 
@@ -235,7 +237,7 @@ diff follows the file), and scroll the commit details and the diff.
 | `:` | Go to line number (whole file) |
 | `d` | Show what the commit changed, removed lines included (whole file) |
 | `z` | Maximize / restore |
-| `esc` | Back to the commits |
+| `esc` | Hide its search highlights, then back to the commits |
 
 **Input box** (the `/`, `&` and `:` boxes and the branch picker)
 
@@ -279,9 +281,9 @@ guideline, so the same keys do the same thing in all four:
 | `H`/`L` | Left / right half a page |
 | `home`/`end` | Line start / end (not top / bottom) |
 | `:` | Go to line number (track, monitor, and git-graph's whole files) |
-| `/`, `n`/`N` | Search (regex, smart case), next / previous match |
+| `/`, `n`/`N` | Search what the focused pane shows (regex, smart case), next / previous match |
 | `&` | Filter: show only what matches (lines; in git-graph the commits that change a matching file, in claude-sessions the sessions); `&` again narrows, `!pattern` hides |
-| `esc` | Hide search highlights, then go back, then remove the newest filter |
+| `esc` | Hide the focused pane's search highlights, then go back, then remove the newest filter |
 | `w` | Toggle wrap (track, monitor) |
 | `#` | Toggle line numbers (track, monitor, and git-graph's whole files) |
 | `d` | Show what changed: since the previous run (monitor), or what the commit changed (git-graph's whole files) |
@@ -298,8 +300,11 @@ HEAD.
 
 ### Shared search
 
-`/` opens the same small input box near the top of the screen in all four
-(in the style of snacks.nvim's input):
+`/` searches what the pane with focus shows, the pane `j`/`k` move: `track`'s
+log, `monitor`'s output, `git-graph`'s commits, commit details, file list,
+diff or whole file, and `claude-sessions`' sessions, preview or clean mode's
+list. Each pane keeps its own search. It opens the same small input box near
+the top of the screen in all four (in the style of snacks.nvim's input):
 
 ```
           ╭───────────────────── Search ─────────────────────╮
@@ -318,11 +323,11 @@ HEAD.
   `ctrl-u`/`ctrl-w` delete to the start / the previous word, `↑`/`↓` browse
   earlier searches, and `backspace` on an empty box closes it.
 - `n`/`N` move to the next / previous match. The current match's line is
-  highlighted (in `git-graph` it is the selected commit, in `claude-sessions`
-  the selected session), and the view only scrolls when the match is off
-  screen, keeping 3 lines of context. Scroll the current match out of view
-  and `n`/`N` start from the screen instead.
-- The main panel's title shows the search and the current match, e.g.
+  highlighted (in a list it is the selected item: `git-graph`'s commit or
+  file, `claude-sessions`' session or clean mode's item), and the view only
+  scrolls when the match is off screen, keeping 3 lines of context. Scroll
+  the current match out of view and `n`/`N` start from the screen instead.
+- The searched pane's title shows the search and the current match, e.g.
   `/error  3/12`.
 - Matches are highlighted in black on yellow. `esc` hides the highlights but
   keeps the search (the title then says `hidden`), like vim's `:noh`; `n`/`N`
@@ -506,6 +511,8 @@ screen. `f` in the file list opens the selected file whole directly.
   language bat knows is colored, including any you added with
   `bat cache --build`. Colors are left out without bat and for files over
   2 MiB; the footer says once when bat is missing.
+- **`/`** searches the file as shown (with `d`, the removed lines too), and
+  `n`/`N` step through the matches, as in the diff and the other panes.
 - **Line numbers** are on from the start, and **`#`** turns them off and on.
   **`:`** goes to a line, as in track and monitor: the line goes to the middle
   of the screen, and the numbers stay on the left when scrolling sideways.
