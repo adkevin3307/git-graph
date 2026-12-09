@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
 use git2::{Oid, Repository};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -263,8 +262,14 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(repo: Repository, opts: LoadOptions) -> Result<Self> {
+    #[cfg(test)]
+    pub fn new(repo: Repository, opts: LoadOptions) -> anyhow::Result<Self> {
         let snap = repo::load(&repo, &opts)?;
+        Ok(Self::with_history(repo, opts, snap))
+    }
+
+    /// The app for a history already read (see [`repo::load`]).
+    pub fn with_history(repo: Repository, opts: LoadOptions, snap: Snapshot) -> Self {
         let mut app = App {
             repo,
             opts,
@@ -320,7 +325,7 @@ impl App {
                 app.snap.commits.len()
             );
         }
-        Ok(app)
+        app
     }
 
     /// r: reload the repository and redraw the whole screen, like r in track

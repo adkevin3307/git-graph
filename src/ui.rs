@@ -100,6 +100,47 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
+/// The screen while the history of the repository in `workdir` is read: the frame
+/// [`draw`] fills once it is, with empty panels, so only their contents change then.
+pub fn draw_loading(f: &mut Frame, workdir: &str) {
+    let [header_area, main, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+    let line = header(
+        "git-graph",
+        &short_path(workdir),
+        Vec::new(),
+        String::new(),
+        header_area.width,
+    );
+    f.render_widget(line, header_area);
+
+    let wide = main.width >= 120;
+    let [list, side] = if wide {
+        Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(main)
+    } else {
+        Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(main)
+    };
+    let block = panel("Commits", true);
+    let inner = block.inner(list);
+    f.render_widget(block, list);
+    f.render_widget(
+        Paragraph::new(Line::styled("reading the history…", Style::new().fg(DIM)).centered()),
+        inner,
+    );
+    let [info, files] = if wide {
+        Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(side)
+    } else {
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(side)
+    };
+    f.render_widget(panel("Commit", false), info);
+    f.render_widget(panel("Files", false), files);
+    f.render_widget(footer_hints(&[("q", "quit")], footer.width), footer);
+}
+
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let mut status = vec![
         Span::styled("  on ", Style::new().fg(DIM)),
@@ -1358,5 +1399,31 @@ mod tests {
         assert_eq!(shown[(2, 0)].symbol(), " ");
         assert_eq!(shown[(3, 0)].symbol(), "┌");
         assert_eq!(shown[(3, 1)].symbol(), "│");
+    }
+
+    #[test]
+    fn the_loading_screen_draws_at_any_size() {
+        for (w, h) in [
+            (1, 1),
+            (2, 3),
+            (10, 4),
+            (40, 6),
+            (119, 30),
+            (120, 30),
+            (200, 50),
+        ] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw_loading(f, "/nowhere/repo")).unwrap();
+        }
+        let mut term = Terminal::new(TestBackend::new(130, 20)).unwrap();
+        term.draw(|f| draw_loading(f, "/nowhere/repo")).unwrap();
+        let buf = term.backend().buffer();
+        let rows: Vec<String> = (0..20)
+            .map(|y| (0..130).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        assert!(rows[0].contains("git-graph") && rows[0].contains("nowhere/repo"));
+        assert!(rows[1].starts_with("╭ Commits"));
+        assert!(rows[2].contains("reading the history…"));
+        assert!(rows[19].contains("q quit"));
     }
 }

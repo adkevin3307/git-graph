@@ -152,6 +152,11 @@ git-graph [OPTIONS] [PATH]
 | `--no-mouse` | Don't capture the mouse: drag uses the terminal's own selection, and the wheel scrolls only where the terminal supports alternate scroll mode |
 | `--print` | Print the graph to stdout instead of starting the TUI |
 
+A long history is read in the background: the screen opens at once, the
+Commits panel says `reading the history…` until the graph is ready, and `q`
+or `ctrl-c` quits meanwhile. Keys typed then (`/` and a search, say) take
+effect once the graph is shown.
+
 ## Layout
 
 ```

@@ -170,6 +170,7 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone)]
 pub struct LoadOptions {
     pub all: bool,
     pub limit: usize,
@@ -181,6 +182,17 @@ pub struct LoadOptions {
 
 pub fn open(path: &Path) -> Result<Repository> {
     Repository::discover(path).with_context(|| format!("not a git repository: {}", path.display()))
+}
+
+/// The repository's working directory (its git directory when it has none), as the
+/// header shows it.
+pub fn workdir(repo: &Repository) -> String {
+    repo.workdir()
+        .unwrap_or_else(|| repo.path())
+        .display()
+        .to_string()
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// Text that may not be UTF-8 (old commits in another encoding): shown with
@@ -344,13 +356,7 @@ pub fn load(repo: &Repository, opts: &LoadOptions) -> Result<Snapshot> {
     );
 
     Ok(Snapshot {
-        workdir: repo
-            .workdir()
-            .unwrap_or_else(|| repo.path())
-            .display()
-            .to_string()
-            .trim_end_matches('/')
-            .to_string(),
+        workdir: workdir(repo),
         head_name,
         head,
         primary: primary_name,
