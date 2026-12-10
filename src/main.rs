@@ -184,8 +184,10 @@ fn wait_for_history(
             }
             let ctrl_c =
                 key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-            // After other keys, q may be part of what they start (a search for "q")
-            if ctrl_c || (key.code == KeyCode::Char('q') && keys.is_empty()) {
+            // After other keys, q may be part of what they start (a search for "q"); ctrl-q
+            // or alt-q doesn't quit, as in the graph
+            let q = key.code == KeyCode::Char('q') && !app::chord(&key);
+            if ctrl_c || (q && keys.is_empty()) {
                 return Ok(Waited::Quit(None));
             }
             keys.push(key);

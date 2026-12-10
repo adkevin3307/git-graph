@@ -839,7 +839,8 @@ impl App {
                 else {
                     unreachable!()
                 };
-                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                // Plain y only: ctrl-y or alt-y cancels, as any other key does
+                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) && !chord(&key) {
                     match action {
                         Pending::Checkout { id, branch } => {
                             match repo::checkout(&self.repo, id, branch.as_deref()) {
@@ -862,6 +863,11 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let half = (self.page / 2).max(1) as isize;
         self.status.clear();
+        // Of ctrl or alt with a character, only ctrl-c (quit) and ctrl-d/u/f/b (paging)
+        let own = ctrl && matches!(key.code, KeyCode::Char('c' | 'd' | 'u' | 'f' | 'b'));
+        if chord(&key) && !own {
+            return;
+        }
         if self.diff.is_some() {
             self.key_diff(key, ctrl, half);
             return;
@@ -987,7 +993,8 @@ impl App {
             KeyCode::Char('?') => self.mode = Mode::Help { scroll: 0 },
             KeyCode::Char('y') => self.yank(),
             KeyCode::Char('r') => return self.refresh(),
-            KeyCode::Char('f') => {
+            // Not ctrl-f, which pages down
+            KeyCode::Char('f') if !ctrl => {
                 self.toggle_file();
                 self.focus = Focus::Diff;
                 return;
@@ -1967,6 +1974,15 @@ fn edit_input(editor: &mut LineEditor, key: KeyEvent) -> bool {
     true
 }
 
+/// Ctrl or alt with a character. Such a key does only its own binding, never the plain
+/// key's action, as in track: ctrl-q doesn't quit. (Ctrl and alt together are AltGr on
+/// some keyboards, which types ordinary characters.)
+pub fn chord(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_))
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+            != key.modifiers.contains(KeyModifiers::ALT)
+}
+
 /// A file to show whole: uncolored at first, and colored once bat is done with it.
 fn file_view(at: FileAt, path: &str, bat: Option<&Path>) -> FileView {
     let (lines, note, coloring) = match at.content {
@@ -2737,6 +2753,67 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(selected(&app), "c1");
         assert_eq!(app.files_search.as_ref().unwrap().matcher.label(), r"a\.rs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ctrl_or_alt_with_a_letter_does_only_its_own_binding() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = code_app("app-chords");
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        draw(&mut app, &mut term);
+        let (ctrl, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+        let key = |app: &mut App, c: char, m: KeyModifiers| {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), m))
+        };
+        // The commits: not the plain key's action (ctrl-q doesn't quit, alt-b opens no
+        // picker, ...)
+        for (c, m) in [
+            ('q', ctrl),
+            ('q', alt),
+            ('b', alt),
+            ('/', ctrl),
+            ('j', alt),
+            ('o', ctrl),
+        ] {
+            key(&mut app, c, m);
+        }
+        assert!(!app.quit && matches!(app.mode, Mode::Normal));
+        assert_eq!(selected(&app), "c2");
+        // The diff: ctrl-f pages down rather than showing the whole file, ctrl-z is no zen
+        app.focus = Focus::Files;
+        app.file_selected = 1;
+        press(&mut app, KeyCode::Enter);
+        draw(&mut app, &mut term);
+        key(&mut app, 'f', ctrl);
+        assert!(!app.whole_file() && app.diff.as_ref().unwrap().scroll > 0);
+        key(&mut app, 'b', ctrl);
+        assert_eq!(app.diff.as_ref().unwrap().scroll, 0);
+        key(&mut app, 'z', ctrl);
+        key(&mut app, 'q', alt);
+        assert!(!app.diff_fullscreen() && !app.quit);
+        // The checkout prompt for c1: ctrl-y and alt-y cancel, as any other key does
+        press(&mut app, KeyCode::Esc);
+        app.focus = Focus::Graph;
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(selected(&app), "c1");
+        for m in [ctrl, alt] {
+            press(&mut app, KeyCode::Char('o'));
+            assert!(matches!(app.mode, Mode::Confirm { .. }));
+            key(&mut app, 'y', m);
+            assert!(matches!(app.mode, Mode::Normal));
+            assert_eq!(app.status, "Cancelled");
+        }
+        let repo = Repository::open(&dir).unwrap();
+        assert_eq!(repo.head().unwrap().name().unwrap(), "refs/heads/main");
+        // Ctrl and alt together are AltGr, which types the character: j moves down
+        app.focus = Focus::Graph;
+        press(&mut app, KeyCode::Char('k'));
+        key(&mut app, 'j', ctrl | alt);
+        assert_eq!(selected(&app), "c1");
+        key(&mut app, 'c', ctrl);
+        assert!(app.quit);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
