@@ -112,7 +112,11 @@ pub fn color(bat: &Path, name: &str, text: String) -> Receiver<Vec<SourceLine>> 
     rx
 }
 
+/// A byte-order mark, which bat leaves out at the start of a file.
+const BOM: char = '\u{FEFF}';
+
 fn run_bat(bat: &Path, name: &str, text: &str) -> Option<Vec<SourceLine>> {
+    let input = bat_input(text);
     // The user's theme and syntax mappings apply; these override anything in bat's config
     // that would change the text: decorations, wrapping, tabs and the pager.
     let mut child = Command::new(bat)
@@ -135,7 +139,7 @@ fn run_bat(bat: &Path, name: &str, text: &str) -> Option<Vec<SourceLine>> {
     // for us to read it once the pipe is full.
     let output = std::thread::scope(|s| {
         s.spawn(move || {
-            let _ = stdin.write_all(text.as_bytes());
+            let _ = stdin.write_all(input.as_bytes());
         });
         child.wait_with_output()
     })
@@ -143,17 +147,43 @@ fn run_bat(bat: &Path, name: &str, text: &str) -> Option<Vec<SourceLine>> {
     if !output.status.success() {
         return None;
     }
-    let lines = parse(&output.stdout)?;
+    let mut lines = parse(&output.stdout)?;
+    if text.starts_with(BOM)
+        && let Some(first) = lines.first_mut()
+        && !first.text.starts_with(BOM)
+    {
+        // Put back, uncolored, as the plain lines show it
+        first.text.insert(0, BOM);
+        let width = BOM.len_utf8() as u32;
+        for span in &mut first.spans {
+            span.0 += width;
+            span.1 += width;
+        }
+    }
     let plain = plain_lines(text);
     let same =
         lines.len() == plain.len() && lines.iter().zip(&plain).all(|(a, b)| a.text == b.text);
     same.then_some(lines)
 }
 
-/// bat's colored output as lines. Colors, italics and underlines are kept; bold and
-/// backgrounds are dropped, as everywhere else in the tools.
+/// The text for bat, with `�` for what it would turn into an escape code or a line break
+/// in its output: escape characters, and carriage returns that don't end a line. Both are
+/// shown as `�` anyway.
+fn bat_input(text: &str) -> String {
+    let mut chars = text.chars().peekable();
+    let mut input = String::with_capacity(text.len());
+    while let Some(c) = chars.next() {
+        let lone_cr = c == '\r' && chars.peek().is_some_and(|&next| next != '\n');
+        let replaced = c == '\x1b' || lone_cr;
+        input.push(if replaced { '\u{FFFD}' } else { c });
+    }
+    input
+}
+
+/// bat's colored output as lines, split like [`plain_lines`]: a final newline ends the
+/// last line. Colors, italics and underlines are kept; bold and backgrounds are dropped,
+/// as everywhere else in the tools.
 fn parse(output: &[u8]) -> Option<Vec<SourceLine>> {
-    let output = output.strip_suffix(b"\n").unwrap_or(output);
     if output.is_empty() {
         return Some(Vec::new());
     }
@@ -166,9 +196,6 @@ fn parse(output: &[u8]) -> Option<Vec<SourceLine>> {
             for span in &line.spans {
                 let style = kept(line.style.patch(span.style));
                 chars.extend(span.content.chars().map(|c| (c, style)));
-            }
-            if chars.last().is_some_and(|&(c, _)| c == '\r') {
-                chars.pop();
             }
             show(chars.into_iter())
         })
@@ -262,19 +289,54 @@ mod tests {
     }
 
     #[test]
+    fn bat_output_has_the_lines_of_the_file() {
+        // Uncolored, bat's output is the file: its lines are the plain ones, blank last
+        // lines included (a file that ended in one went uncolored)
+        for text in [
+            "",
+            "a",
+            "a\n",
+            "\n",
+            "a\n\n",
+            "a\n\n\n",
+            "a\r\n\r\n",
+            "a\n\nb",
+        ] {
+            assert_eq!(
+                parse(text.as_bytes()).unwrap(),
+                plain_lines(text),
+                "{text:?}"
+            );
+        }
+        // An escape character or a lone carriage return in the file reaches bat as `�`,
+        // as shown, so it can't start an escape code or a line there
+        let text = "a\x1b[0mb\r\nc\rd\r";
+        assert_eq!(bat_input(text), "a\u{FFFD}[0mb\r\nc\u{FFFD}d\r");
+        assert_eq!(
+            parse(bat_input(text).as_bytes()).unwrap(),
+            plain_lines(text)
+        );
+    }
+
+    #[test]
     fn bat_colors_a_file_like_the_plain_text() {
         let Some(bat) = find_bat() else {
             return; // bat isn't installed here
         };
+        let texts = |lines: &[SourceLine]| lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>();
         let text = "fn main() {\n\tlet s = \"x\"; // done\n}\n";
         let lines = color(&bat, "src/main.rs", text.to_string()).recv().unwrap();
-        assert_eq!(
-            lines.iter().map(|l| &l.text).collect::<Vec<_>>(),
-            plain_lines(text)
-                .iter()
-                .map(|l| &l.text)
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(texts(&lines), texts(&plain_lines(text)));
         assert!(lines.iter().any(|l| !l.spans.is_empty()));
+        // Each of these left a file uncolored: a byte-order mark (bat leaves it out), an
+        // escape character, a lone carriage return and a blank last line
+        let text = "\u{FEFF}fn main() {\r\n\
+                    \tlet s = \"\x1b[0m\"; // done\r\n\
+                    \tlet t = 1;\rlet u = 2;\n}\n\n";
+        let lines = color(&bat, "src/main.rs", text.to_string()).recv().unwrap();
+        assert_eq!(texts(&lines), texts(&plain_lines(text)));
+        assert!(lines.iter().any(|l| !l.spans.is_empty()));
+        // The mark itself uncolored
+        assert!(lines[0].spans.iter().all(|s| s.0 >= 3));
     }
 }
