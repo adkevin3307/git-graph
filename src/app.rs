@@ -2739,6 +2739,39 @@ mod tests {
     }
 
     #[test]
+    fn z_for_zen_is_in_the_footers_where_it_works() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = code_app("app-zen");
+        // As wide as the whole file's footer: every hint fits
+        let mut term = Terminal::new(TestBackend::new(145, 30)).unwrap();
+        let mut footer = |app: &mut App| draw(app, &mut term).pop().unwrap().trim_end().to_string();
+        // The file list with a diff open, the diff and the whole file
+        app.focus = Focus::Files;
+        app.file_selected = 1;
+        press(&mut app, KeyCode::Enter);
+        app.focus = Focus::Files;
+        assert!(footer(&mut app).contains("  f whole file  z zen  ←/→ panes  "));
+        app.focus = Focus::Diff;
+        assert!(footer(&mut app).contains("  f whole file  z zen  tab next file  "));
+        press(&mut app, KeyCode::Char('f'));
+        app.status.clear();
+        let whole = footer(&mut app);
+        assert!(whole.ends_with("  f diff  z zen  tab next file  esc back  ? help  q quit"));
+        // z: the diff alone, the same footer; z again: back
+        press(&mut app, KeyCode::Char('z'));
+        assert!(app.diff_fullscreen());
+        assert_eq!(footer(&mut app), whole);
+        press(&mut app, KeyCode::Char('z'));
+        assert!(!app.diff_fullscreen() && app.whole_file());
+        // Gone with the diff: z works only while one is open
+        press(&mut app, KeyCode::Esc);
+        assert!(app.diff.is_none());
+        assert!(!footer(&mut app).contains("z zen"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn searched_panes_draw_at_any_size() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;

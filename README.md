@@ -51,8 +51,8 @@ graph that you can browse, search and diff from the keyboard.
 - **Commit details and changed files** beside the graph, with `+/-` counts
   and rename detection.
 - **Diffs in place of the graph** with the commit details and file list still
-  visible; maximize with `z`, scroll sideways with `h`/`l`, `tab` through
-  files.
+  visible; maximize with `z` (zen), scroll sideways with `h`/`l`, `tab`
+  through files.
 - **Whole files**: `f` shows the file as it is at that commit instead of its
   diff, with syntax colors from [bat](https://github.com/sharkdp/bat) when it
   is installed, and line numbers (`#` hides them). `:` goes to a line, and `d`
@@ -236,7 +236,7 @@ diff follows the file), and scroll the commit details and the diff.
 | `#` | Toggle line numbers (whole file) |
 | `:` | Go to line number (whole file) |
 | `d` | Show what the commit changed, removed lines included (whole file) |
-| `z` | Maximize / restore |
+| `z` | Zen: maximize / restore |
 | `esc` | Hide its search highlights, then back to the commits |
 
 **Input box** (the `/`, `&` and `:` boxes and the branch picker)
