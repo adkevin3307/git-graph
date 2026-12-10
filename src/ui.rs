@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::{App, FileRow, FileView, Focus, Mode, branch_matches};
 use crate::graph::Cell;
 use crate::matcher::Matcher;
-use crate::repo::{DiffKind, Mark, RefKind};
+use crate::repo::{DiffKind, Mark, RefKind, UNCHANGED};
 use crate::selection::{self, Pane, PaneLayout};
 
 // Fixed RGB colors (not terminal theme colors, which vary and can be dark,
@@ -514,7 +514,12 @@ fn draw_files(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
         .files
         .iter()
         .fold((0, 0), |(a, r), x| (a + x.added, r + x.removed));
-    let title = format!("Files ({})  +{adds} -{dels}", d.files.len());
+    // With a, every file of the commit, the ones it changes marked
+    let title = if app.all_files {
+        format!("All files ({})  +{adds} -{dels}", d.files.len())
+    } else {
+        format!("Files ({})  +{adds} -{dels}", d.files.len())
+    };
     let items: Vec<ListItem> = d
         .files
         .iter()
@@ -530,14 +535,16 @@ fn draw_files(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
                 spans.push(Span::styled(format!("{old} → "), Style::new().fg(DIM)));
             }
             spans.push(Span::raw(fc.path.clone()));
-            spans.push(Span::styled(
-                format!(" +{}", fc.added),
-                Style::new().fg(Color::Green),
-            ));
-            spans.push(Span::styled(
-                format!(" -{}", fc.removed),
-                Style::new().fg(Color::Red),
-            ));
+            if fc.status != UNCHANGED {
+                spans.push(Span::styled(
+                    format!(" +{}", fc.added),
+                    Style::new().fg(Color::Green),
+                ));
+                spans.push(Span::styled(
+                    format!(" -{}", fc.removed),
+                    Style::new().fg(Color::Red),
+                ));
+            }
             let line = Line::from(spans);
             ListItem::new(match &search {
                 Some(m) => highlight_line(line, m),
@@ -588,6 +595,8 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     if let Some(file) = &d.file {
         title.push_str(if file.before {
             "  whole file, before this commit"
+        } else if d.unchanged {
+            "  whole file, unchanged by this commit"
         } else {
             "  whole file"
         });
@@ -745,6 +754,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     } else {
         // Same order as track and monitor: movement, search, this pane's own
         // keys, back, then help and quit.
+        // a: all the files, or the changed ones again
+        let all = if app.all_files { "changed" } else { "all" };
         let keys: &[(&str, &str)] = if app.whole_file() && app.focus == Focus::Diff {
             &[
                 ("j/k", "down/up"),
@@ -801,6 +812,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("q", "quit"),
             ]
         } else if app.diff.is_some() {
+            // The file list beside a diff: in half a 252-column window (124 to 127
+            // columns) only ←/→ panes goes, keeping a and z zen
             &[
                 ("j/k", "down/up"),
                 ("g/G", "top/bottom"),
@@ -808,7 +821,22 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("n/N", "next/prev"),
                 ("enter", "open"),
                 ("f", "whole file"),
+                ("a", all),
                 ("z", "zen"),
+                ("←/→", "panes"),
+                ("esc", "back"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]
+        } else if app.focus == Focus::Files {
+            &[
+                ("j/k", "down/up"),
+                ("g/G", "top/bottom"),
+                ("/", "search"),
+                ("n/N", "next/prev"),
+                ("enter", "open"),
+                ("f", "whole file"),
+                ("a", all),
                 ("←/→", "panes"),
                 ("esc", "back"),
                 ("?", "help"),
@@ -883,6 +911,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("m", "merged parent (repeat to cycle)"),
         ("b", "branch, tag & stash picker (regex, smart case)"),
         ("D", "diff of the whole commit"),
+        ("a", "file list: all the files at the commit / changed ones"),
         ("y", "copy the commit hash"),
         ("Diff", ""),
         ("tab / shift-tab", "next / previous file"),

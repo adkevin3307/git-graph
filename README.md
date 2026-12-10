@@ -49,7 +49,8 @@ graph that you can browse, search and diff from the keyboard.
   the trunk is always blue. Deleted branches are named from their merge
   messages.
 - **Commit details and changed files** beside the graph, with `+/-` counts
-  and rename detection.
+  and rename detection. `a` lists all the files of the commit instead, the
+  changed ones marked, so that any of them can be read whole.
 - **Diffs in place of the graph** with the commit details and file list still
   visible; maximize with `z` (zen), scroll sideways with `h`/`l`, `tab`
   through files.
@@ -222,6 +223,7 @@ diff follows the file), and scroll the commit details and the diff.
 | `m` | Merged parent (repeat to cycle through every parent of an octopus merge) |
 | `b` | Branch, tag & stash picker (regex, smart case; `enter` to jump) |
 | `D` | Diff of the whole commit |
+| `a` | All the files at the commit in the file list, or only the changed ones again |
 | `y` | Copy the commit hash (OSC 52) |
 
 **Diff** (shown in place of the commits)
@@ -451,6 +453,11 @@ Commits title shows the filters and what they leave, e.g.
 again goes back to the diff. Either way, the lines you were reading stay on
 screen. `f` in the file list opens the selected file whole directly.
 
+With `a`, the file list has all the files of the commit, not only the ones
+it changes, which keep their status letter and counts. A file the commit
+leaves as it was has no diff, so it opens whole, as it is at that commit.
+`tab` then goes on to the next file's diff, unless `f` asked for whole files.
+
 ```
 ╭ 9348a33e src/app.rs  [2/3]  whole file · changes ────────────────────╮
 │ 519 │         let ctrl = key.modifiers.contains(KeyModifiers::CONTRO…│
@@ -501,7 +508,7 @@ cargo test     # graph layout, file filter, whole file, merge-message parsing, s
 |---|---|
 | `src/graph.rs` | Branch tracing, column assignment, connector rows and drawing (pure, unit-tested) |
 | `src/filter.rs` | File filter: each commit's changed paths, and parents rewritten to the commits shown (pure, unit-tested) |
-| `src/repo.rs` | Loading history, refs and branch specs with git2; the filtered history; commit details, changed paths, diffs, files as of a commit and what it changed in them |
+| `src/repo.rs` | Loading history, refs and branch specs with git2; the filtered history; commit details, all its files, changed paths, diffs, files as of a commit and what it changed in them |
 | `src/highlight.rs` | Syntax colors for whole files: runs bat in the background and reads its colored output |
 | `src/app.rs` | Application state and key/mouse handling |
 | `src/ui.rs` | Rendering with ratatui |

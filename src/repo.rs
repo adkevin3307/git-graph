@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
@@ -40,8 +40,13 @@ pub struct CommitInfo {
     pub color: usize,
 }
 
+/// The status of a file a commit leaves as it was: the file list shows those too with
+/// `a` (all the files).
+pub const UNCHANGED: char = ' ';
+
 #[derive(Clone, Debug)]
 pub struct FileChange {
+    /// What the commit does to the file: `A`, `D`, `M`, `R`, `C`, `T`, or `UNCHANGED`.
     pub status: char,
     /// For display (invalid UTF-8 replaced).
     pub path: String,
@@ -841,27 +846,76 @@ fn stash_untracked<'r>(commit: &git2::Commit<'r>) -> Option<git2::Commit<'r>> {
     .then_some(untracked)
 }
 
+/// The files of `commit` in an index in memory, so nothing is written to the
+/// repository: its tree, and for a stash the untracked files it saved, which
+/// `git stash show -u` counts among its files.
+fn files_of(commit: &git2::Commit) -> Result<git2::Index> {
+    let mut files = git2::Index::new()?;
+    files.read_tree(&commit.tree()?)?;
+    if let Some(untracked) = stash_untracked(commit) {
+        let mut saved = git2::Index::new()?;
+        saved.read_tree(&untracked.tree()?)?;
+        for entry in saved.iter() {
+            files.add(&entry)?;
+        }
+    }
+    Ok(files)
+}
+
 /// What `commit` changes against its first parent, with `opts`. The untracked files a
-/// stash saved are added files, as `git stash show -u` shows them: they are put with the
-/// stash's other files in an index in memory, so nothing is written to the repository.
+/// stash saved are added files, as `git stash show -u` shows them.
 fn diff_with_parent<'r>(
     repo: &'r Repository,
     commit: &git2::Commit<'r>,
     opts: &mut DiffOptions,
 ) -> Result<git2::Diff<'r>> {
-    let tree = commit.tree()?;
     let parent_tree = commit.parent(0).ok().map(|p| p.tree()).transpose()?;
-    let Some(untracked) = stash_untracked(commit) else {
+    if stash_untracked(commit).is_none() {
+        let tree = commit.tree()?;
         return Ok(repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(opts))?);
-    };
-    let mut files = git2::Index::new()?;
-    files.read_tree(&tree)?;
-    let mut saved = git2::Index::new()?;
-    saved.read_tree(&untracked.tree()?)?;
-    for entry in saved.iter() {
-        files.add(&entry)?;
     }
+    let files = files_of(commit)?;
     Ok(repo.diff_tree_to_index(parent_tree.as_ref(), Some(&files), Some(opts))?)
+}
+
+/// Every file of commit `id`, for the file list's `a`: `changed`, the files it changes,
+/// among the ones it leaves as they were (`UNCHANGED`), in path order. A file it deletes
+/// is listed too, where it was, and so are the untracked files a stash saved.
+pub fn all_files(repo: &Repository, id: Oid, changed: &[FileChange]) -> Result<Vec<FileChange>> {
+    let commit = repo.find_commit(id)?;
+    let listed: HashSet<&[u8]> = changed.iter().map(|f| f.raw_path.as_slice()).collect();
+    let mut files = changed.to_vec();
+    for entry in files_of(&commit)?.iter() {
+        if listed.contains(entry.path.as_slice()) {
+            continue;
+        }
+        files.push(FileChange {
+            status: UNCHANGED,
+            path: String::from_utf8_lossy(&entry.path).into_owned(),
+            old_path: None,
+            raw_path: entry.path,
+            raw_old_path: None,
+            added: 0,
+            removed: 0,
+        });
+    }
+    files.sort_by(|a, b| a.raw_path.cmp(&b.raw_path));
+    Ok(files)
+}
+
+/// The entry at `path` (`/` between folders) in `tree`.
+fn tree_entry(
+    repo: &Repository,
+    tree: &git2::Tree,
+    path: &[u8],
+) -> Option<git2::TreeEntry<'static>> {
+    let mut names = path.split(|&b| b == b'/');
+    let mut entry = tree.get_name_bytes(names.next()?)?.to_owned();
+    for name in names {
+        let folder = repo.find_tree(entry.id()).ok()?;
+        entry = folder.get_name_bytes(name)?.to_owned();
+    }
+    Some(entry)
 }
 
 fn diff_for<'r>(repo: &'r Repository, id: Oid, pathspec: Option<&str>) -> Result<git2::Diff<'r>> {
@@ -1066,8 +1120,16 @@ pub fn file_diff(repo: &Repository, id: Oid, path: Option<&FileChange>) -> Resul
 }
 
 /// A file as of a commit, for the whole-file view: its text at the commit (before it,
-/// when the commit deletes the file), and what the commit did to each line.
+/// when the commit deletes the file), and what the commit did to each line. A file the
+/// commit leaves as it was (`a` lists those too) is as it is in the commit.
 pub fn file_at(repo: &Repository, id: Oid, f: &FileChange) -> Result<FileAt> {
+    if f.status == UNCHANGED {
+        let tree = repo.find_commit(id)?.tree()?;
+        let entry = tree_entry(repo, &tree, &f.raw_path)
+            .with_context(|| format!("the commit has no {}", f.path))?;
+        let submodule = entry.filemode() == i32::from(git2::FileMode::Commit);
+        return file_content(repo, entry.id(), submodule, false);
+    }
     let diff = single_file_diff(repo, id, f)?;
     let is_file = |p: Option<&[u8]>| p == Some(f.raw_path.as_slice());
     let Some(idx) = diff
@@ -1083,19 +1145,28 @@ pub fn file_at(repo: &Repository, id: Oid, f: &FileChange) -> Result<FileAt> {
     } else {
         delta.new_file()
     };
+    let submodule = side.mode() == git2::FileMode::Commit;
+    let mut at = file_content(repo, side.id(), submodule, before)?;
+    if !before && matches!(at.content, FileContent::Text(_)) {
+        add_changes(&diff, idx, &mut at)?;
+    }
+    Ok(at)
+}
+
+/// The file whose content is blob `id` (a submodule's commit when `submodule`), its lines
+/// all removed when it is the file `before` a commit that deletes it; a note instead when
+/// it isn't shown as text.
+fn file_content(repo: &Repository, id: Oid, submodule: bool, before: bool) -> Result<FileAt> {
     let note = |text: String| FileAt {
         content: FileContent::Note(text),
         before,
         marks: Vec::new(),
         removed: Vec::new(),
     };
-    if side.mode() == git2::FileMode::Commit {
-        return Ok(note(format!(
-            "(submodule at {})",
-            &side.id().to_string()[..8]
-        )));
+    if submodule {
+        return Ok(note(format!("(submodule at {})", &id.to_string()[..8])));
     }
-    let blob = repo.find_blob(side.id())?;
+    let blob = repo.find_blob(id)?;
     if blob.is_binary() {
         return Ok(note(format!("(binary file, {})", size_text(blob.size()))));
     }
@@ -1107,16 +1178,12 @@ pub fn file_at(repo: &Repository, id: Oid, f: &FileChange) -> Result<FileAt> {
     }
     let text = String::from_utf8_lossy(blob.content()).into_owned();
     let lines = crate::highlight::line_count(&text);
-    let mut at = FileAt {
+    Ok(FileAt {
         content: FileContent::Text(text),
         before,
         marks: vec![if before { Mark::Removed } else { Mark::None }; lines],
         removed: Vec::new(),
-    };
-    if !before {
-        add_changes(&diff, idx, &mut at)?;
-    }
-    Ok(at)
+    })
 }
 
 /// What the commit did to the file after it, from its diff: the lines it added or
@@ -1800,6 +1867,86 @@ mod file_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Each file's status and path.
+    fn statuses(files: &[FileChange]) -> Vec<(char, &str)> {
+        files.iter().map(|f| (f.status, f.path.as_str())).collect()
+    }
+
+    #[test]
+    fn all_files_are_the_commits_files_with_what_it_changes() {
+        let dir = scratch_dir("all-files");
+        let repo = Repository::init(&dir).unwrap();
+        let c1 = commit(
+            &repo,
+            &[],
+            &[
+                ("a.txt", Some("a\n")),
+                ("b.txt", Some("b\n")),
+                ("dir/c.txt", Some("c\n")),
+            ],
+            1,
+            "c1",
+        );
+        let c2 = commit(
+            &repo,
+            &[c1],
+            &[
+                ("a.txt", None),
+                ("b.txt", Some("b2\n")),
+                ("dir/d.txt", Some("d\n")),
+            ],
+            2,
+            "c2",
+        );
+        let all = |id| all_files(&repo, id, &detail(&repo, id).unwrap().files).unwrap();
+        // A first commit adds them all
+        assert_eq!(
+            statuses(&all(c1)),
+            [('A', "a.txt"), ('A', "b.txt"), ('A', "dir/c.txt")]
+        );
+        // The commit's files in path order, the ones it changes marked, the one it
+        // deletes where it was
+        let files = all(c2);
+        assert_eq!(
+            statuses(&files),
+            [
+                ('D', "a.txt"),
+                ('M', "b.txt"),
+                (' ', "dir/c.txt"),
+                ('A', "dir/d.txt")
+            ]
+        );
+        // The others are the commit's tree, as git ls-tree -r lists it
+        let mut tree = Vec::new();
+        repo.find_commit(c2)
+            .unwrap()
+            .tree()
+            .unwrap()
+            .walk(git2::TreeWalkMode::PreOrder, |folder, e| {
+                if e.kind() == Some(git2::ObjectType::Blob) {
+                    tree.push(format!("{folder}{}", e.name().unwrap()));
+                }
+                git2::TreeWalkResult::Ok
+            })
+            .unwrap();
+        let listed: Vec<&str> = files
+            .iter()
+            .filter(|f| f.status != 'D')
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(listed, tree);
+        // A file the commit leaves as it was is shown whole as it is, in a folder too
+        let at = file_at(&repo, c2, file_in(&files, "dir/c.txt")).unwrap();
+        assert_eq!(at.content, FileContent::Text("c\n".into()));
+        assert_eq!(at.marks, [Mark::None]);
+        assert!(!at.before && at.removed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn file_in<'a>(files: &'a [FileChange], path: &str) -> &'a FileChange {
+        files.iter().find(|f| f.path == path).unwrap()
+    }
+
     /// How many files there are under `dir`, folders included.
     fn files_under(dir: &std::path::Path) -> usize {
         std::fs::read_dir(dir).map_or(0, |entries| {
@@ -1866,6 +2013,16 @@ mod file_tests {
         let at = file_at(&repo, stash, u).unwrap();
         assert_eq!(at.content, FileContent::Text("u\n".into()));
         assert_eq!(at.marks, [Mark::Added]);
+        // With all the stash's files (a), the untracked ones among them
+        assert_eq!(
+            statuses(&all_files(&repo, stash, &d.files).unwrap()),
+            [
+                ('M', "a.txt"),
+                (' ', "b.txt"),
+                ('A', "new/x.txt"),
+                ('A', "u.txt")
+            ]
+        );
         // Nothing was written to the repository to put them together
         assert_eq!(files_under(&dir.join(".git/objects")), objects);
 
@@ -1879,13 +2036,12 @@ mod file_tests {
             5,
             "Merge",
         );
-        let files: Vec<String> = detail(&repo, m)
-            .unwrap()
-            .files
-            .into_iter()
-            .map(|f| f.path)
-            .collect();
-        assert_eq!(files, ["b.txt"]);
+        let d = detail(&repo, m).unwrap();
+        assert_eq!(statuses(&d.files), [('M', "b.txt")]);
+        assert_eq!(
+            statuses(&all_files(&repo, m, &d.files).unwrap()),
+            [(' ', "a.txt"), ('M', "b.txt")]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -58,6 +58,11 @@ pub struct DiffView {
     pub file_index: Option<usize>,
     /// The file as of the commit, shown whole instead of the diff (`f`).
     pub file: Option<FileView>,
+    /// Files are shown whole (`f`): moving to another file keeps showing them whole.
+    pub wants_whole: bool,
+    /// The commit leaves the file as it was (`a` lists those too): without a diff, it is
+    /// shown whole either way.
+    pub unchanged: bool,
 }
 
 impl DiffView {
@@ -181,6 +186,8 @@ pub struct App {
     pub focus: Focus,
     pub mode: Mode,
     pub detail: Option<CommitDetail>,
+    /// The file list shows all the commit's files (`a`), not only the ones it changes.
+    pub all_files: bool,
     pub file_selected: usize,
     pub diff: Option<DiffView>,
     /// The active search and the commits it matches, in graph order.
@@ -276,6 +283,7 @@ impl App {
             focus: Focus::Graph,
             mode: Mode::Normal,
             detail: None,
+            all_files: false,
             file_selected: 0,
             diff: None,
             search: None,
@@ -399,11 +407,47 @@ impl App {
         self.file_selected = 0;
         self.files_offset = 0;
         self.commit_scroll = 0;
-        self.detail = self
-            .snap
-            .commits
-            .get(self.selected)
-            .and_then(|c| repo::detail(&self.repo, c.id).ok());
+        let id = self.snap.commits.get(self.selected).map(|c| c.id);
+        self.detail = id.and_then(|id| repo::detail(&self.repo, id).ok());
+        if self.all_files
+            && let Some(d) = &mut self.detail
+        {
+            match repo::all_files(&self.repo, d.id, &d.files) {
+                Ok(files) => d.files = files,
+                Err(e) => self.status = format!("Can't list the files: {e:#}"),
+            }
+        }
+    }
+
+    /// a: the file list shows all the commit's files, or only the changed ones again. The
+    /// file selected, or shown in place of the commits, stays so while it is listed.
+    fn toggle_all_files(&mut self) {
+        self.all_files = !self.all_files;
+        let shown = self.diff.as_ref().map(|d| d.file_index);
+        let at = shown.unwrap_or(Some(self.file_selected));
+        let path = at
+            .and_then(|i| self.detail.as_ref()?.files.get(i))
+            .map(|f| f.raw_path.clone());
+        let scroll = self.commit_scroll;
+        self.load_detail();
+        self.commit_scroll = scroll;
+        let Some(detail) = &self.detail else { return };
+        let found = path.and_then(|p| detail.files.iter().position(|f| f.raw_path == p));
+        match (shown, found) {
+            // Still listed, where the diff's title says
+            (Some(Some(_)), Some(i)) => {
+                self.file_selected = i;
+                let title = file_title(detail, i);
+                if let Some(d) = &mut self.diff {
+                    d.file_index = Some(i);
+                    d.title = title;
+                }
+            }
+            // A file the commit doesn't change, no longer listed: back to the list
+            (Some(Some(_)), None) => self.close_diff(),
+            (_, Some(i)) => self.file_selected = i,
+            (_, None) => {}
+        }
     }
 
     /// Selects commit `id`; `what` names it in messages. When the file filter hides it,
@@ -874,8 +918,13 @@ impl App {
             // The selected file whole, as of the commit
             KeyCode::Char('f') if self.focus == Focus::Files => {
                 self.open_diff(Some(self.file_selected));
-                if self.diff.is_some() {
-                    self.toggle_file();
+                if let Some(d) = &mut self.diff {
+                    // A file the commit doesn't change is whole already
+                    if d.file.is_some() {
+                        d.wants_whole = true;
+                    } else {
+                        self.toggle_file();
+                    }
                     self.focus = Focus::Diff;
                 }
             }
@@ -902,6 +951,7 @@ impl App {
                     self.focus = Focus::Diff;
                 }
             }
+            KeyCode::Char('a') => self.toggle_all_files(),
             KeyCode::Char('/') => self.open_search(),
             KeyCode::Char('n') => self.search_next(true),
             KeyCode::Char('N') => self.search_next(false),
@@ -960,6 +1010,7 @@ impl App {
             KeyCode::Char('?') => self.mode = Mode::Help { scroll: 0 },
             KeyCode::Char('y') => self.yank(),
             KeyCode::Char('r') => return self.refresh(),
+            KeyCode::Char('a') => return self.toggle_all_files(),
             // Not ctrl-f, which pages down
             KeyCode::Char('f') if !ctrl => {
                 self.toggle_file();
@@ -1062,23 +1113,17 @@ impl App {
     }
 
     fn open_diff(&mut self, file: Option<usize>) {
-        // Moving to another file keeps showing files whole
-        let whole = file.is_some() && self.whole_file();
+        // Moving to another file keeps showing files whole once f asked for it
+        let wants_whole = file.is_some() && self.diff.as_ref().is_some_and(|d| d.wants_whole);
         let Some(detail) = &self.detail else { return };
         let f = file.and_then(|i| detail.files.get(i));
-        if file.is_some() && f.is_none() {
-            return;
-        }
-        let short = &detail.id.to_string()[..8];
-        let title = match f {
-            Some(f) => format!(
-                "{short} {}  [{}/{}]",
-                f.path,
-                file.unwrap() + 1,
-                detail.files.len()
-            ),
-            None => format!("{short} (all files)"),
+        let title = match file {
+            Some(i) if i < detail.files.len() => file_title(detail, i),
+            Some(_) => return,
+            None => format!("{} (whole commit)", &detail.id.to_string()[..8]),
         };
+        // A file the commit leaves as it was has no diff: it is shown whole
+        let unchanged = f.is_some_and(|f| f.status == repo::UNCHANGED);
         match repo::file_diff(&self.repo, detail.id, f) {
             Ok(lines) => {
                 // In display columns: CJK text is twice as wide as its characters
@@ -1095,9 +1140,11 @@ impl App {
                     max_width,
                     file_index: file,
                     file: None,
+                    wants_whole,
+                    unchanged,
                 });
-                if whole {
-                    self.toggle_file();
+                if wants_whole || unchanged {
+                    self.show_whole();
                 }
             }
             Err(e) => self.status = format!("Diff failed: {e:#}"),
@@ -1109,15 +1156,34 @@ impl App {
         self.diff.as_ref().is_some_and(|d| d.file.is_some())
     }
 
-    /// f: the diff's file shown whole, as of the commit, or back to its diff. Either way
-    /// the lines that were on screen stay in view.
+    /// f: the diff's file shown whole, as of the commit, or back to its diff, and the next
+    /// files the same way (a file the commit doesn't change has no diff). Either way the
+    /// lines that were on screen stay in view.
     fn toggle_file(&mut self) {
         let (page, changes) = (self.page, self.show_changes);
         let Some(d) = self.diff.as_mut() else { return };
-        if let Some(file) = d.file.take() {
-            d.scroll = diff_scroll_for(&d.lines, d.scroll, &file, changes, page);
+        if d.file.is_none() {
+            self.show_whole();
+            if let Some(d) = self.diff.as_mut() {
+                d.wants_whole = d.file.is_some();
+            }
             return;
         }
+        if d.unchanged {
+            self.status = "The commit doesn't change this file: it has no diff".into();
+            return;
+        }
+        if let Some(file) = d.file.take() {
+            d.scroll = diff_scroll_for(&d.lines, d.scroll, &file, changes, page);
+            d.wants_whole = false;
+        }
+    }
+
+    /// Shows the diff's file whole, as of the commit, with the lines that were on screen
+    /// still in view.
+    fn show_whole(&mut self) {
+        let changes = self.show_changes;
+        let Some(d) = self.diff.as_mut() else { return };
         let file = self
             .detail
             .as_ref()
@@ -1603,6 +1669,11 @@ impl App {
                 self.show_changes,
                 d.rows(self.show_changes)
             ),
+            // The commit's files, all of them or the changed ones (`a`)
+            (Focus::Files, _) => self
+                .detail
+                .as_ref()
+                .map_or(String::new(), |d| format!("{} {}", d.id, self.all_files)),
             // A few short lines: the text itself
             _ => self.pane_text(pane).join("\n"),
         }
@@ -1921,6 +1992,18 @@ pub fn chord(key: &KeyEvent) -> bool {
 }
 
 /// A file to show whole: uncolored at first, and colored once bat is done with it.
+/// The diff's title for file `i` of the commit: the commit, the file, and where it is in
+/// the list.
+fn file_title(detail: &CommitDetail, i: usize) -> String {
+    format!(
+        "{} {}  [{}/{}]",
+        &detail.id.to_string()[..8],
+        detail.files[i].path,
+        i + 1,
+        detail.files.len()
+    )
+}
+
 fn file_view(at: FileAt, path: &str, bat: Option<&Path>) -> FileView {
     let (lines, note, coloring) = match at.content {
         FileContent::Text(text) => {
@@ -2063,6 +2146,9 @@ fn plain(line: &ratatui::text::Line) -> String {
 
 /// A changed file as the file list shows it.
 pub fn file_row_text(fc: &repo::FileChange) -> String {
+    if fc.status == repo::UNCHANGED {
+        return format!("  {}", fc.path);
+    }
     let old = fc
         .old_path
         .as_ref()
@@ -2751,7 +2837,7 @@ mod tests {
         app.file_selected = 1;
         press(&mut app, KeyCode::Enter);
         app.focus = Focus::Files;
-        assert!(footer(&mut app).contains("  f whole file  z zen  ←/→ panes  "));
+        assert!(footer(&mut app).contains("  f whole file  a all  z zen  ←/→ panes  "));
         app.focus = Focus::Diff;
         assert!(footer(&mut app).contains("  f whole file  z zen  tab next file  "));
         press(&mut app, KeyCode::Char('f'));
@@ -2770,6 +2856,119 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(app.diff.is_none());
         assert!(!footer(&mut app).contains("z zen"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lists_all_the_files_of_the_commit_and_shows_unchanged_ones_whole() {
+        let (dir, mut app) = app("app-all-files");
+        app.bat = None;
+        let files = |app: &App| -> Vec<(char, String)> {
+            let d = app.detail.as_ref().unwrap();
+            d.files.iter().map(|f| (f.status, f.path.clone())).collect()
+        };
+        let title = |app: &App| app.diff.as_ref().unwrap().title.clone();
+        let own = |list: &[(char, &str)]| -> Vec<(char, String)> {
+            list.iter().map(|&(c, p)| (c, p.to_string())).collect()
+        };
+        assert_eq!(selected(&app), "c4");
+        assert_eq!(files(&app), own(&[('M', "src/a.rs")]));
+        // a: every file of c4, the one it changes still selected
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(
+            files(&app),
+            own(&[(' ', "README.md"), ('M', "src/a.rs"), (' ', "src/b.rs")])
+        );
+        assert_eq!(app.file_selected, 1);
+        // A file c4 doesn't change has no diff: it opens whole, as it is at c4
+        app.focus = Focus::Files;
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.whole_file() && app.diff.as_ref().unwrap().unchanged);
+        assert!(title(&app).ends_with("README.md  [1/3]"));
+        assert_eq!(app.pane_text(Focus::Diff), ["v2"]);
+        // and f has no diff to go back to
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.whole_file() && app.status.contains("no diff"));
+        // tab: the next file's diff, as f never asked for whole files
+        press(&mut app, KeyCode::Tab);
+        assert!(!app.whole_file() && title(&app).ends_with("src/a.rs  [2/3]"));
+        // Once f does, all are whole, through the unchanged ones too
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Tab);
+        assert!(app.whole_file() && title(&app).ends_with("src/b.rs  [3/3]"));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.whole_file() && title(&app).ends_with("src/a.rs  [2/3]"));
+        // a again: only the changed files, the one open staying open
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(files(&app), own(&[('M', "src/a.rs")]));
+        assert!(app.whole_file() && title(&app).ends_with("src/a.rs  [1/1]"));
+        press(&mut app, KeyCode::Char('a'));
+        assert!(title(&app).ends_with("src/a.rs  [2/3]"));
+        // An unchanged file open isn't listed with only the changed ones: back to the list
+        press(&mut app, KeyCode::BackTab);
+        assert!(title(&app).ends_with("README.md  [1/3]"));
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.diff.is_none() && app.focus == Focus::Files);
+        // f in the list on an unchanged file: whole, and so are the next files
+        press(&mut app, KeyCode::Char('a'));
+        app.file_selected = 2;
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.whole_file() && title(&app).ends_with("src/b.rs  [3/3]"));
+        press(&mut app, KeyCode::BackTab);
+        assert!(app.whole_file() && title(&app).ends_with("src/a.rs  [2/3]"));
+        // While it is on, every commit lists all its files: the merge's (esc closes the
+        // file, then goes back to the commits)
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(selected(&app), "Merge branch 'feature'");
+        assert_eq!(
+            files(&app),
+            own(&[('M', "README.md"), (' ', "src/a.rs"), ('A', "src/b.rs")])
+        );
+        // and the file list's search goes through them all
+        app.focus = Focus::Files;
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "a.rs");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.file_selected, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_is_in_the_file_lists_footers_in_half_a_wide_window() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = app("app-all-files-footer");
+        app.bat = None;
+        app.focus = Focus::Files;
+        for width in [124, 127] {
+            let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            let mut footer =
+                |app: &mut App| draw(app, &mut term).pop().unwrap().trim_end().to_string();
+            for (all, hint) in [(false, "  a all  "), (true, "  a changed  ")] {
+                app.all_files = all;
+                app.diff = None;
+                let list = footer(&mut app);
+                assert!(list.contains(hint), "{width}: {list}");
+                assert!(
+                    list.ends_with("esc back  ? help  q quit"),
+                    "{width}: {list}"
+                );
+                // Beside a diff, z zen too
+                press(&mut app, KeyCode::Enter);
+                app.focus = Focus::Files;
+                let list = footer(&mut app);
+                assert!(list.contains(hint), "{width}: {list}");
+                assert!(list.contains("  z zen  "), "{width}: {list}");
+                assert!(
+                    list.ends_with("esc back  ? help  q quit"),
+                    "{width}: {list}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
