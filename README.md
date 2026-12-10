@@ -52,8 +52,9 @@ graph that you can browse, search and diff from the keyboard.
   and rename detection. `a` lists all the files of the commit instead, the
   changed ones marked, so that any of them can be read whole.
 - **Diffs in place of the graph** with the commit details and file list still
-  visible; maximize with `z` (zen), scroll sideways with `h`/`l`, `tab`
-  through files.
+  visible: `enter` on a file opens its diff and `esc` closes it. Maximize
+  with `z` (zen), scroll sideways with `h`/`l` or `←`/`→`, `tab` through
+  files.
 - **Whole files**: `f` shows the file as it is at that commit instead of its
   diff, with syntax colors from [bat](https://github.com/sharkdp/bat) when it
   is installed, and line numbers (`#` hides them). `:` goes to a line, and `d`
@@ -178,7 +179,8 @@ On terminals narrower than 120 columns the side panes move below the graph.
 The commit list, the file list and the diff show a scrollbar on their right
 border when they don't fit.
 The focused pane has a highlighted border; `←`/`→` move focus through
-**graph → commit → files → diff**, as in git-igitt.
+**graph → commit → files**. A file opened from the file list (`enter`) takes
+the graph's place, and the focus until `esc` closes it.
 
 ## Keys
 
@@ -186,8 +188,8 @@ Press `?` in the app for this list (`j`/`k` or the wheel scroll it when it
 doesn't fit; any other key closes it).
 
 What `j`/`k`, `g`/`G` and paging do depends on the focused pane (`←`/`→`
-move focus): they move the selection in the commit and file lists (a shown
-diff follows the file), and scroll the commit details and the diff.
+move focus): they move the selection in the commit and file lists, and
+scroll the commit details and the diff.
 
 **Navigation**
 
@@ -197,10 +199,10 @@ diff follows the file), and scroll the commit details and the diff.
 | `ctrl-d`/`ctrl-u` | Half page down / up |
 | `PgDn`/`PgUp`, `ctrl-f`/`ctrl-b` | Page down / up |
 | `g`/`G` | Top / bottom |
-| `h`/`l` | Left / right 4 columns (diff) |
+| `h`/`l`, `←`/`→` | Left / right 4 columns (diff) |
 | `H`/`L` | Left / right half a page (diff) |
 | `home`/`end` | Line start / end (diff) |
-| `←`/`→` | Previous / next pane: commits, commit, files, diff |
+| `←`/`→` | Previous / next pane: commits, commit, files |
 | `enter` | Open: the files, then a file's diff |
 
 **Search & filter**
@@ -225,7 +227,7 @@ diff follows the file), and scroll the commit details and the diff.
 | `a` | All the files at the commit in the file list, or only the changed ones again |
 | `y` | Copy the commit hash (OSC 52) |
 
-**Diff** (shown in place of the commits)
+**Diff** (shown in place of the commits, with the focus until `esc` closes it)
 
 | Key | Action |
 |---|---|
@@ -235,7 +237,7 @@ diff follows the file), and scroll the commit details and the diff.
 | `:` | Go to line number (whole file) |
 | `d` | Show what the commit changed, removed lines included (whole file) |
 | `z` | Zen: maximize / restore |
-| `esc` | Hide its search highlights, then leave zen, then back to the commits |
+| `esc` | Hide its search highlights, then leave zen, then close it, back to the files |
 
 **Input box** (the `/`, `&` and `:` boxes and the branch picker)
 
@@ -252,7 +254,7 @@ diff follows the file), and scroll the commit details and the diff.
 | Key | Action |
 |---|---|
 | wheel | Scroll (`ctrl`: faster) |
-| click | Select a commit, file or pane |
+| click | Select a commit or pane, or open a file |
 | drag | Select text; copied on release (OSC 52) |
 | shift + drag | The terminal's own selection |
 

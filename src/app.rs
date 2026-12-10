@@ -356,9 +356,11 @@ impl App {
                 let found = current.and_then(|id| self.snap.index.get(&id).copied());
                 if found.is_none() {
                     // The selected commit is gone (amend, rebase, deleted branch): its
-                    // details and diff no longer apply
+                    // details and an open file of it no longer apply
                     self.detail = None;
-                    self.diff = None;
+                    if self.diff.is_some() {
+                        self.close_diff();
+                    }
                 }
                 // Still there: keep its details (a commit never changes)
                 let i = found.unwrap_or(0);
@@ -652,15 +654,21 @@ impl App {
             MouseEventKind::ScrollRight => self.hscroll(HSTEP as isize),
             MouseEventKind::ScrollLeft => self.hscroll(-(HSTEP as isize)),
             MouseEventKind::Down(_) if inside(self.files_area, ev.column, ev.row, 1) => {
-                // Click a file to show its diff in place of the graph.
+                // Click a file to open it in place of the graph, or to show it instead of
+                // the one open
                 let i = self.files_offset + (ev.row - self.files_area.y - 1) as usize;
                 if self.detail.as_ref().is_some_and(|d| i < d.files.len()) {
                     self.file_selected = i;
                     self.open_diff(i);
-                    self.focus = Focus::Files;
+                    if self.diff.is_some() {
+                        self.focus = Focus::Diff;
+                    }
                 }
             }
-            MouseEventKind::Down(_) if inside(self.commit_area, ev.column, ev.row, 0) => {
+            // An open file keeps the focus until esc closes it
+            MouseEventKind::Down(_)
+                if self.diff.is_none() && inside(self.commit_area, ev.column, ev.row, 0) =>
+            {
                 self.focus = Focus::Commit;
             }
             MouseEventKind::Down(_)
@@ -794,39 +802,20 @@ impl App {
         self.diff.is_some() && self.diff_maximized && self.focus == Focus::Diff
     }
 
-    /// → : move focus to the next pane (graph → commit → files → diff),
-    /// opening the selected file's diff when entering the diff pane.
+    /// → : move focus to the next pane (graph → commit → files), stopping at the files: a
+    /// file opens with enter. While one is open, ← and → scroll it instead.
     fn focus_right(&mut self) {
         self.focus = match self.focus {
             Focus::Graph => Focus::Commit,
-            Focus::Commit => Focus::Files,
-            Focus::Files | Focus::Diff => {
-                if self.diff.is_none() {
-                    self.open_diff(self.file_selected);
-                }
-                if self.diff.is_some() {
-                    Focus::Diff
-                } else {
-                    Focus::Files
-                }
-            }
+            Focus::Commit | Focus::Files | Focus::Diff => Focus::Files,
         };
     }
 
-    /// ← : move focus to the previous pane (diff → files → commit → graph).
-    /// Going back to the graph closes the diff that replaced it.
+    /// ← : move focus to the previous pane (files → commit → graph).
     fn focus_left(&mut self) {
         self.focus = match self.focus {
-            Focus::Diff => {
-                self.diff_maximized = false;
-                Focus::Files
-            }
-            Focus::Files => Focus::Commit,
-            Focus::Commit | Focus::Graph => {
-                self.diff = None;
-                self.diff_maximized = false;
-                Focus::Graph
-            }
+            Focus::Files | Focus::Diff => Focus::Commit,
+            Focus::Commit | Focus::Graph => Focus::Graph,
         };
     }
 
@@ -976,28 +965,21 @@ impl App {
         }
     }
 
-    /// Keys while a diff is shown in place of the graph. Focus is either
-    /// the diff panel or the file list beside it.
+    /// Keys while a file is open in place of the graph, its diff or the whole file. It
+    /// keeps the focus until esc closes it, back to the file list beside it.
     fn key_diff(&mut self, key: KeyEvent, ctrl: bool, half: isize) {
         match key.code {
             KeyCode::Tab => return self.cycle_diff_file(1),
             KeyCode::BackTab => return self.cycle_diff_file(-1),
-            KeyCode::Char('z') => {
-                self.diff_maximized = !self.diff_maximized;
-                self.focus = Focus::Diff;
-                return;
-            }
-            KeyCode::Right => return self.focus_right(),
-            KeyCode::Left => return self.focus_left(),
-            // Esc first hides the search highlights of the pane that has focus
+            KeyCode::Char('z') => return self.diff_maximized = !self.diff_maximized,
+            // Esc first hides the search highlights
             KeyCode::Esc if self.pane_search(self.focus).is_some_and(|s| !s.hidden) => {
                 return self.hide_pane_search(self.focus);
             }
             // then leaves zen (z), and only then closes the diff
             KeyCode::Esc if self.diff_fullscreen() => return self.diff_maximized = false,
             KeyCode::Esc => return self.close_diff(),
-            // The search is in the pane that has focus: the diff, the file list or the
-            // commit's details
+            // The search is in the diff or the whole file
             KeyCode::Char('/') => return self.open_search(),
             KeyCode::Char('n') => return self.search_next(true),
             KeyCode::Char('N') => return self.search_next(false),
@@ -1008,11 +990,7 @@ impl App {
             KeyCode::Char('r') => return self.refresh(),
             KeyCode::Char('a') => return self.toggle_all_files(),
             // Not ctrl-f, which pages down
-            KeyCode::Char('f') if !ctrl => {
-                self.toggle_file();
-                self.focus = Focus::Diff;
-                return;
-            }
+            KeyCode::Char('f') if !ctrl => return self.toggle_file(),
             // The whole file's own keys
             KeyCode::Char('#' | ':' | 'd') if !ctrl && !self.whole_file() => {
                 self.status = "#, : and d work in the whole file (f)".into();
@@ -1025,28 +1003,6 @@ impl App {
             }
             KeyCode::Char('d') if !ctrl => return self.toggle_changes(),
             _ => {}
-        }
-        if self.focus == Focus::Files {
-            let n = self.detail.as_ref().map_or(0, |d| d.files.len());
-            match key.code {
-                KeyCode::Down | KeyCode::Char('j') => self.step_diff_file(1),
-                KeyCode::Up | KeyCode::Char('k') => self.step_diff_file(-1),
-                KeyCode::Char('g') if n > 0 => self.goto_diff_file(0),
-                KeyCode::Char('G') if n > 0 => self.goto_diff_file(n - 1),
-                KeyCode::Enter => self.focus = Focus::Diff,
-                _ => {}
-            }
-            return;
-        }
-        if self.focus == Focus::Commit {
-            match key.code {
-                KeyCode::Down | KeyCode::Char('j') => self.scroll_commit(1),
-                KeyCode::Up | KeyCode::Char('k') => self.scroll_commit(-1),
-                KeyCode::Char('g') => self.commit_scroll = 0,
-                KeyCode::Char('G') => self.scroll_commit(isize::MAX / 2),
-                _ => {}
-            }
-            return;
         }
         let page = self.page as isize;
         let wide = (self.diff_text.width as isize / 2).max(1);
@@ -1065,24 +1021,13 @@ impl App {
             KeyCode::PageUp => scroll(-page),
             KeyCode::Char('g') => d.scroll = 0,
             KeyCode::Char('G') => d.scroll = max,
-            KeyCode::Char('h') => self.hscroll(-(HSTEP as isize)),
-            KeyCode::Char('l') => self.hscroll(HSTEP as isize),
+            KeyCode::Left | KeyCode::Char('h') => self.hscroll(-(HSTEP as isize)),
+            KeyCode::Right | KeyCode::Char('l') => self.hscroll(HSTEP as isize),
             KeyCode::Char('H') => self.hscroll(-wide),
             KeyCode::Char('L') => self.hscroll(wide),
             KeyCode::Home => self.hscroll(isize::MIN / 2),
             KeyCode::End => self.hscroll(isize::MAX / 2),
             _ => {}
-        }
-    }
-
-    fn step_diff_file(&mut self, delta: isize) {
-        let n = self.detail.as_ref().map_or(0, |d| d.files.len());
-        let Some(i) = self.diff.as_ref().map(|d| d.file_index) else {
-            return;
-        };
-        let j = i.saturating_add_signed(delta);
-        if j < n {
-            self.goto_diff_file(j);
         }
     }
 
@@ -2816,14 +2761,15 @@ mod tests {
         // As wide as the whole file's footer: every hint fits
         let mut term = Terminal::new(TestBackend::new(145, 30)).unwrap();
         let mut footer = |app: &mut App| draw(app, &mut term).pop().unwrap().trim_end().to_string();
-        // The file list with a diff open, the diff and the whole file
+        // The diff, which keeps the focus (no ←/→ panes), and the whole file
         app.focus = Focus::Files;
         app.file_selected = 1;
         press(&mut app, KeyCode::Enter);
-        app.focus = Focus::Files;
-        assert!(footer(&mut app).contains("  f whole file  a all  z zen  ←/→ panes  "));
-        app.focus = Focus::Diff;
-        assert!(footer(&mut app).contains("  f whole file  z zen  tab next file  "));
+        let diff = footer(&mut app);
+        assert!(
+            diff.ends_with("  h/l left/right  f whole file  z zen  tab next file  ? help"),
+            "{diff}"
+        );
         press(&mut app, KeyCode::Char('f'));
         app.status.clear();
         let whole = footer(&mut app);
@@ -2922,7 +2868,7 @@ mod tests {
     }
 
     #[test]
-    fn a_is_in_the_file_lists_footers_in_half_a_wide_window() {
+    fn a_is_in_the_file_lists_footer_in_half_a_wide_window() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
         let (dir, mut app) = app("app-all-files-footer");
@@ -2934,16 +2880,8 @@ mod tests {
                 |app: &mut App| draw(app, &mut term).pop().unwrap().trim_end().to_string();
             for (all, hint) in [(false, "  a all  "), (true, "  a changed  ")] {
                 app.all_files = all;
-                app.diff = None;
                 let list = footer(&mut app);
                 assert!(list.contains(hint), "{width}: {list}");
-                assert!(list.ends_with("  ? help"), "{width}: {list}");
-                // Beside a diff, z zen too
-                press(&mut app, KeyCode::Enter);
-                app.focus = Focus::Files;
-                let list = footer(&mut app);
-                assert!(list.contains(hint), "{width}: {list}");
-                assert!(list.contains("  z zen  "), "{width}: {list}");
                 assert!(list.ends_with("  ? help"), "{width}: {list}");
             }
         }
@@ -2991,6 +2929,91 @@ mod tests {
     }
 
     #[test]
+    fn arrows_go_through_three_panes_and_scroll_an_open_file() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = code_app("app-arrows");
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        draw(&mut app, &mut term);
+        // → goes from the commits to the commit and the files, where it stops: no file opens
+        assert!(app.focus == Focus::Graph);
+        for focus in [Focus::Commit, Focus::Files, Focus::Files] {
+            press(&mut app, KeyCode::Right);
+            assert!(app.focus == focus && app.diff.is_none());
+        }
+        // ← goes back, stopping at the commits
+        for focus in [Focus::Commit, Focus::Graph, Focus::Graph] {
+            press(&mut app, KeyCode::Left);
+            assert!(app.focus == focus);
+        }
+        // enter opens a file from the list, with the focus
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.focus == Focus::Diff);
+        assert!(
+            app.diff
+                .as_ref()
+                .unwrap()
+                .title
+                .ends_with("src/a.rs  [2/2]")
+        );
+        // It keeps it: ← and → scroll it sideways like h and l (on a screen narrower than
+        // its lines), and the file stays open
+        let mut term = Terminal::new(TestBackend::new(24, 40)).unwrap();
+        draw(&mut app, &mut term);
+        let hscroll = |app: &App| app.diff.as_ref().unwrap().hscroll;
+        press(&mut app, KeyCode::Right);
+        assert_eq!(hscroll(&app), HSTEP);
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(hscroll(&app), 2 * HSTEP);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(hscroll(&app), 0);
+        press(&mut app, KeyCode::Left);
+        assert!(app.focus == Focus::Diff && app.diff.is_some());
+        // A click on the commit's details leaves it the focus; one on a file shows that
+        // file, which takes it
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        draw(&mut app, &mut term);
+        let click = |app: &mut App, area: fn(&App) -> Rect, row: u16| {
+            let area = area(app);
+            app.on_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: area.x + 2,
+                row: area.y + row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        click(&mut app, |app| app.commit_area, 1);
+        assert!(app.focus == Focus::Diff);
+        click(&mut app, |app| app.files_area, 1);
+        assert!(app.focus == Focus::Diff);
+        assert!(
+            app.diff
+                .as_ref()
+                .unwrap()
+                .title
+                .ends_with("README.md  [1/2]")
+        );
+        // esc closes it, back to the file list; a click on a file opens it with the focus
+        press(&mut app, KeyCode::Esc);
+        assert!(app.diff.is_none() && app.focus == Focus::Files);
+        draw(&mut app, &mut term);
+        click(&mut app, |app| app.files_area, 2);
+        assert!(app.focus == Focus::Diff);
+        assert!(
+            app.diff
+                .as_ref()
+                .unwrap()
+                .title
+                .ends_with("src/a.rs  [2/2]")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn esc_in_zen_hides_the_highlights_then_leaves_zen_then_closes_the_diff() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
@@ -3016,9 +3039,9 @@ mod tests {
         let screen = draw(&mut app, &mut term);
         assert!(screen.iter().any(|r| r.contains("╭ Commit")));
         assert!(screen.iter().any(|r| r.contains("╭ Files")));
-        // esc: back to the commits
+        // esc: closed, back to the file list
         press(&mut app, KeyCode::Esc);
-        assert!(app.diff.is_none());
+        assert!(app.diff.is_none() && app.focus == Focus::Files);
         // The same from the whole file: zen first
         press(&mut app, KeyCode::Enter);
         press(&mut app, KeyCode::Char('f'));

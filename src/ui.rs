@@ -773,6 +773,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("?", "help"),
             ]
         } else if app.diff.is_some() && app.focus == Focus::Diff {
+            // An open file keeps the focus: no ←/→ panes, as ← and → scroll it like h/l
             &[
                 ("j/k", "down/up"),
                 ("g/G", "top/bottom"),
@@ -782,16 +783,6 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("f", "whole file"),
                 ("z", "zen"),
                 ("tab", "next file"),
-                ("←/→", "panes"),
-                ("?", "help"),
-            ]
-        } else if app.focus == Focus::Commit && app.diff.is_some() {
-            &[
-                ("j/k", "down/up"),
-                ("g/G", "top/bottom"),
-                ("/", "search"),
-                ("n/N", "next/prev"),
-                ("←/→", "panes"),
                 ("?", "help"),
             ]
         } else if app.focus == Focus::Commit {
@@ -801,20 +792,6 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("/", "search"),
                 ("n/N", "next/prev"),
                 ("&", "filter"),
-                ("←/→", "panes"),
-                ("?", "help"),
-            ]
-        } else if app.diff.is_some() {
-            // The file list beside a diff (& and b work once it is closed)
-            &[
-                ("j/k", "down/up"),
-                ("g/G", "top/bottom"),
-                ("/", "search"),
-                ("n/N", "next/prev"),
-                ("enter", "open"),
-                ("f", "whole file"),
-                ("a", all),
-                ("z", "zen"),
                 ("←/→", "panes"),
                 ("?", "help"),
             ]
@@ -871,13 +848,10 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("ctrl-d/u", "half page down / up"),
         ("PgDn/PgUp, ctrl-f/b", "page down / up"),
         ("g/G", "top / bottom"),
-        ("h/l", "left / right 4 columns (diff)"),
+        ("h/l, ← / →", "left / right 4 columns (diff)"),
         ("H/L", "left / right half a page (diff)"),
         ("home/end", "line start / end (diff)"),
-        (
-            "← / →",
-            "previous / next pane: commits, commit, files, diff",
-        ),
+        ("← / →", "previous / next pane: commits, commit, files"),
         ("enter", "open: the files, then a file's diff"),
         ("Search & filter", ""),
         (
@@ -912,7 +886,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("z", "zen: maximize / restore"),
         (
             "esc",
-            "hide its search highlights, leave zen, back to the commits",
+            "hide its search highlights, leave zen, back to the files",
         ),
         ("Input box", ""),
         ("←/→ home/end ctrl-a/e", "move the cursor"),
