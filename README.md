@@ -148,7 +148,7 @@ git-graph [OPTIONS] [PATH]
 
 | Option | Description |
 |---|---|
-| `--head-only` | Only show history reachable from HEAD (default: all branches and tags) |
+| `--head-only` | Only show history reachable from HEAD, with the stashes made on it (default: all branches and tags) |
 | `-n, --limit <N>` | Maximum number of commits to load (default: 20000) |
 | `-m, --main <BRANCH>` | Trunk branch: leftmost column and color 0 (default: first of `main`, `master`, `trunk`, `develop`, `origin/main`, `origin/master`) |
 | `--no-compact` | Give every branch connector its own row instead of sharing free commit rows (like git-igitt's `--sparse`) |

@@ -324,19 +324,19 @@ pub fn load(repo: &Repository, opts: &LoadOptions) -> Result<Snapshot> {
             color: 0,
         });
     }
+    // With --head-only, only the stashes made on HEAD's history: made on a commit HEAD
+    // has, read or not (-n)
+    let on_head = |base: Option<Oid>| {
+        opts.all
+            || head
+                .zip(base)
+                .is_some_and(|(h, b)| h == b || repo.graph_descendant_of(h, b).unwrap_or(false))
+    };
     let stashes = if opts.stash {
-        add_stashes(repo, &mut commits)?
+        add_stashes(repo, &mut commits, on_head)?
     } else {
         Vec::new()
     };
-    for (n, &id) in stashes.iter().enumerate() {
-        let label = RefLabel {
-            name: format!("stash@{{{n}}}"),
-            kind: RefKind::Stash,
-        };
-        refs.entry(id).or_default().push(label.clone());
-        branches.push(BranchEntry { label, target: id });
-    }
     // At least as long as core.abbrev asks, as libgit2's are ("auto" is 7)
     let abbrev = repo
         .config()
@@ -349,6 +349,18 @@ pub fn load(repo: &Repository, opts: &LoadOptions) -> Result<Snapshot> {
         c.short = short;
     }
     let index: HashMap<Oid, usize> = commits.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+    // Numbered as git numbers them, the ones not shown too
+    for (n, &id) in stashes.iter().enumerate() {
+        if !index.contains_key(&id) {
+            continue;
+        }
+        let label = RefLabel {
+            name: format!("stash@{{{n}}}"),
+            kind: RefKind::Stash,
+        };
+        refs.entry(id).or_default().push(label.clone());
+        branches.push(BranchEntry { label, target: id });
+    }
 
     let primary_name = primary_branch(repo, opts.primary.as_deref())?;
     let remotes: Vec<String> = repo
@@ -692,25 +704,34 @@ fn stash_bases(repo: &Repository) -> Vec<Oid> {
 }
 
 /// Insert the stash entries (newest first: stash@{0}, stash@{1}, ...) into
-/// `commits`. A stash commit's extra parents (the index and untracked-file
-/// snapshots) are left out, so each stash shows as one commit on top of the
-/// commit it was made on. Each is placed above that commit, at its place in
-/// time order. Returns the stash commit ids.
-fn add_stashes(repo: &Repository, commits: &mut Vec<CommitInfo>) -> Result<Vec<Oid>> {
+/// `commits`, those `show` keeps given the commit they were made on. A stash
+/// commit's extra parents (the index and untracked-file snapshots) are left out,
+/// so each stash shows as one commit on top of the commit it was made on. Each is
+/// placed above that commit, at its place in time order. Returns the ids of all
+/// the entries, shown or not, so that the n-th is stash@{n}.
+fn add_stashes(
+    repo: &Repository,
+    commits: &mut Vec<CommitInfo>,
+    show: impl Fn(Option<Oid>) -> bool,
+) -> Result<Vec<Oid>> {
     let Ok(reflog) = repo.reflog("refs/stash") else {
         return Ok(Vec::new());
     };
     let mut ids = Vec::new();
     for entry in reflog.iter() {
         let id = entry.id_new();
+        // Every entry keeps its number, shown or not
+        ids.push(id);
         let Ok(commit) = repo.find_commit(id) else {
             continue;
         };
-        ids.push(id);
         if commits.iter().any(|c| c.id == id) {
             continue;
         }
         let base = commit.parent_id(0).ok();
+        if !show(base) {
+            continue;
+        }
         let author = commit.author();
         let time = author.when().seconds();
         let base_pos = base.and_then(|b| commits.iter().position(|c| c.id == b));
@@ -1399,18 +1420,25 @@ mod tests {
             .collect()
     }
 
-    /// Stashes `path` changed to `content` on branch `branch` (made at `tip` and checked
-    /// out for it) at `minute`, then checks out `main` again.
+    /// Stashes `path` changed to `content` at `minute`, made on `branch` (created at `tip`
+    /// when given) or without one on a detached HEAD at `tip`, then goes back to `main`.
     fn stash_on(
         repo: &mut Repository,
-        branch: &str,
-        tip: Oid,
+        branch: Option<&str>,
+        tip: Option<Oid>,
         (path, content): (&str, &str),
         minute: i64,
     ) -> Oid {
-        repo.branch(branch, &repo.find_commit(tip).unwrap(), true)
-            .unwrap();
-        repo.set_head(&format!("refs/heads/{branch}")).unwrap();
+        match (branch, tip) {
+            (Some(b), tip) => {
+                if let Some(t) = tip {
+                    repo.branch(b, &repo.find_commit(t).unwrap(), true).unwrap();
+                }
+                repo.set_head(&format!("refs/heads/{b}")).unwrap();
+            }
+            (None, Some(t)) => repo.set_head_detached(t).unwrap(),
+            (None, None) => unreachable!("a branch or a commit"),
+        }
         repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
             .unwrap();
         std::fs::write(repo.workdir().unwrap().join(path), content).unwrap();
@@ -1427,7 +1455,7 @@ mod tests {
         // e1 on tmp, which forks from main's tip c4, is stashed on and then deleted
         let c4 = repo.refname_to_id("refs/heads/main").unwrap();
         let e1 = commit(&repo, &[c4], &[("e.txt", Some("e\n"))], 9, "e1");
-        let stash = stash_on(&mut repo, "tmp", e1, ("e.txt", "e2\n"), 10);
+        let stash = stash_on(&mut repo, Some("tmp"), Some(e1), ("e.txt", "e2\n"), 10);
         repo.find_branch("tmp", BranchType::Local)
             .unwrap()
             .delete()
@@ -1451,6 +1479,104 @@ mod tests {
         // Without the stashes, nothing brings e1
         let snap = load(&repo, &opts()).unwrap();
         assert!(!snap.index.contains_key(&e1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn head_only_shows_the_stashes_made_on_heads_history() {
+        let (dir, mut repo) = flow_repo("stash-head-only");
+        let id = |snap: &Snapshot, summary: &str| {
+            snap.commits
+                .iter()
+                .find(|c| c.summary == summary)
+                .unwrap()
+                .id
+        };
+        let c2 = id(&load(&repo, &opts()).unwrap(), "c2");
+        // stash@{2} on c2 (detached), stash@{1} on main's tip, stash@{0} on wip's
+        let old = stash_on(&mut repo, None, Some(c2), ("src/a.rs", "old"), 9);
+        let on_main = stash_on(&mut repo, Some("main"), None, ("src/a.rs", "m"), 10);
+        let on_wip = stash_on(&mut repo, Some("wip"), None, ("notes.txt", "w"), 11);
+        let head_only = LoadOptions {
+            all: false,
+            stash: true,
+            ..opts()
+        };
+
+        let snap = load(&repo, &head_only).unwrap();
+        assert!(!snap.index.contains_key(&on_wip));
+        // The others keep their numbers, in the graph and in the picker
+        let label = |id| {
+            snap.refs[&id]
+                .iter()
+                .map(|l| l.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(label(on_main), ["stash@{1}"]);
+        assert_eq!(label(old), ["stash@{2}"]);
+        let picked: Vec<&str> = snap
+            .branches
+            .iter()
+            .filter(|b| b.label.kind == RefKind::Stash)
+            .map(|b| b.label.name.as_str())
+            .collect();
+        assert_eq!(picked, ["stash@{1}", "stash@{2}"]);
+        // and no column is kept for the hidden one
+        assert_eq!(
+            summaries(&snap),
+            [
+                "On main: wip",
+                "On (no branch): wip",
+                "c4",
+                "Merge branch 'feature'",
+                "c3",
+                "f2",
+                "f1",
+                "c2",
+                "c1"
+            ]
+        );
+        assert_eq!(
+            drawn(&snap),
+            [
+                "  ●",
+                "╭─╯ ●",
+                "●   │",
+                "○<╮ │",
+                "● │ │",
+                "│ ● │",
+                "│ ● │",
+                "├─┴─╯",
+                "●",
+                "●"
+            ]
+        );
+        // Made on HEAD's history, not on what was read: from 2 commits, the stash on c2
+        // still shows
+        let snap = load(
+            &repo,
+            &LoadOptions {
+                limit: 2,
+                ..head_only
+            },
+        )
+        .unwrap();
+        assert!(snap.index.contains_key(&old));
+        assert!(!snap.index.contains_key(&c2));
+        // Without --head-only, all three
+        let snap = load(
+            &repo,
+            &LoadOptions {
+                stash: true,
+                ..opts()
+            },
+        )
+        .unwrap();
+        assert!(
+            [old, on_main, on_wip]
+                .iter()
+                .all(|s| snap.index.contains_key(s))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
