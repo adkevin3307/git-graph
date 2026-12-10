@@ -1167,76 +1167,6 @@ fn size_text(bytes: usize) -> String {
     }
 }
 
-/// Safe checkout (refuses to overwrite local changes). Checks out the local
-/// branch if given, otherwise detaches HEAD at the commit. Everything is checked
-/// before the working tree is touched.
-pub fn checkout(repo: &Repository, id: Oid, branch: Option<&str>) -> Result<String> {
-    let commit = repo.find_commit(id)?;
-    let target = match branch {
-        Some(b) => {
-            let found = repo
-                .find_branch(b, git2::BranchType::Local)
-                .with_context(|| format!("no local branch '{b}'"))?;
-            let name = found.get().name()?.to_string();
-            if let Some(path) = checked_out_elsewhere(repo, &name)? {
-                anyhow::bail!("'{b}' is already checked out at {path}");
-            }
-            Some(name)
-        }
-        None => None,
-    };
-    let mut cb = git2::build::CheckoutBuilder::new();
-    cb.safe();
-    repo.checkout_tree(commit.as_object(), Some(&mut cb))
-        .context("checkout failed (uncommitted changes would be overwritten?)")?;
-    match (branch, target) {
-        (Some(b), Some(name)) => {
-            repo.set_head(&name)?;
-            Ok(format!("Switched to branch '{b}'"))
-        }
-        _ => {
-            repo.set_head_detached(id)?;
-            Ok(format!("HEAD detached at {}", &id.to_string()[..8]))
-        }
-    }
-}
-
-/// Where another worktree of this repository has `refname` checked out, if one does:
-/// git keeps a branch checked out in one worktree at a time.
-fn checked_out_elsewhere(repo: &Repository, refname: &str) -> Result<Option<String>> {
-    let head_of = |r: &Repository| r.head().ok().and_then(|h| h.name().ok().map(str::to_owned));
-    let here = repo.path().canonicalize()?;
-    let main = Repository::open(repo.commondir())?;
-    // (git dir, checked out ref, where to say it is)
-    let mut worktrees = vec![(
-        main.path().to_path_buf(),
-        head_of(&main),
-        main.workdir().map(|p| p.display().to_string()),
-    )];
-    for name in main.worktrees()?.iter().flatten().flatten() {
-        let Ok(wt) = main.find_worktree(name) else {
-            continue;
-        };
-        let Ok(r) = Repository::open_from_worktree(&wt) else {
-            continue;
-        };
-        worktrees.push((
-            r.path().to_path_buf(),
-            head_of(&r),
-            Some(wt.path().display().to_string()),
-        ));
-    }
-    for (gitdir, head, path) in worktrees {
-        if gitdir.canonicalize().is_ok_and(|g| g == here) {
-            continue;
-        }
-        if head.as_deref() == Some(refname) {
-            return Ok(Some(path.unwrap_or_else(|| gitdir.display().to_string())));
-        }
-    }
-    Ok(None)
-}
-
 /// Short hashes for `ids`: each the shortest prefix, of `min` hex digits at least, that none
 /// of the others shares. libgit2's short_id() looks every prefix up among all the objects
 /// instead, which lists a folder of loose objects each time: on a network filesystem that
@@ -1376,7 +1306,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{commit, flow_repo, scratch_dir};
+    use super::testing::{commit, flow_repo};
     use super::*;
     use crate::matcher::Matcher;
 
@@ -1695,50 +1625,6 @@ mod tests {
             ["src/a.rs", "src/z.rs"]
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn commit_file(repo: &Repository, file: &str, msg: &str) -> Oid {
-        std::fs::write(repo.workdir().unwrap().join(file), msg).unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(std::path::Path::new(file)).unwrap();
-        index.write().unwrap();
-        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let sig = git2::Signature::now("t", "t@example.com").unwrap();
-        let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
-        let parents: Vec<&git2::Commit> = parent.iter().collect();
-        repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &parents)
-            .unwrap()
-    }
-
-    #[test]
-    fn checkout_checks_before_touching_the_working_tree() {
-        let (dir, wt_dir) = (scratch_dir("main"), scratch_dir("wt"));
-        let repo = Repository::init(&dir).unwrap();
-        let first = commit_file(&repo, "a.txt", "first");
-        let main_branch = repo.head().unwrap().name().unwrap().to_string();
-        // `feature`, one commit ahead, is checked out in a linked worktree
-        let branch = repo
-            .branch("feature", &repo.find_commit(first).unwrap(), false)
-            .unwrap();
-        let mut add = git2::WorktreeAddOptions::new();
-        add.reference(Some(branch.get()));
-        let wt = repo.worktree("wt", &wt_dir, Some(&add)).unwrap();
-        let wt_repo = Repository::open_from_worktree(&wt).unwrap();
-        let second = commit_file(&wt_repo, "b.txt", "second");
-
-        let err = checkout(&repo, second, Some("feature")).unwrap_err();
-        assert!(err.to_string().contains("already checked out"), "{err:#}");
-        // Nothing changed here: same branch, no new file, nothing staged
-        assert_eq!(repo.head().unwrap().name().unwrap(), main_branch);
-        assert!(!dir.join("b.txt").exists());
-        assert!(repo.statuses(None).unwrap().is_empty());
-
-        // A detached HEAD's "HEAD" label is not a branch to switch to
-        assert!(checkout(&repo, first, Some("HEAD")).is_err());
-        assert_eq!(repo.head().unwrap().name().unwrap(), main_branch);
-
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&wt_dir);
     }
 
     #[test]

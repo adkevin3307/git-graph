@@ -12,9 +12,7 @@ use crate::filter::PathIndex;
 use crate::highlight::{self, SourceLine};
 use crate::input::{LineEditor, push_history};
 use crate::matcher::Matcher;
-use crate::repo::{
-    self, CommitDetail, DiffLine, FileAt, FileContent, LoadOptions, Mark, RefKind, Snapshot,
-};
+use crate::repo::{self, CommitDetail, DiffLine, FileAt, FileContent, LoadOptions, Mark, Snapshot};
 use crate::selection::{Pane, PaneLayout, Selection};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,18 +40,10 @@ pub enum Mode {
     Branches {
         selected: usize,
     },
-    Confirm {
-        prompt: String,
-        action: Pending,
-    },
     /// Help overlay, scrolled down by `scroll` lines.
     Help {
         scroll: u16,
     },
-}
-
-pub enum Pending {
-    Checkout { id: Oid, branch: Option<String> },
 }
 
 pub struct DiffView {
@@ -834,28 +824,6 @@ impl App {
             Mode::Filter => self.key_filter(key),
             Mode::Goto => self.key_goto(key),
             Mode::Branches { .. } => self.key_branches(key),
-            Mode::Confirm { .. } => {
-                let Mode::Confirm { action, .. } = std::mem::replace(&mut self.mode, Mode::Normal)
-                else {
-                    unreachable!()
-                };
-                // Plain y only: ctrl-y or alt-y cancels, as any other key does
-                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) && !chord(&key) {
-                    match action {
-                        Pending::Checkout { id, branch } => {
-                            match repo::checkout(&self.repo, id, branch.as_deref()) {
-                                Ok(msg) => {
-                                    self.reload();
-                                    self.status = msg;
-                                }
-                                Err(e) => self.status = format!("{e:#}"),
-                            }
-                        }
-                    }
-                } else {
-                    self.status = "Cancelled".into();
-                }
-            }
         }
     }
 
@@ -956,7 +924,6 @@ impl App {
             KeyCode::Char('p') => self.goto_parent(0),
             KeyCode::Char('m') => self.cycle_merged_parent(),
             KeyCode::Char('c') => self.child(),
-            KeyCode::Char('o') => self.ask_checkout(),
             KeyCode::Char('y') => self.yank(),
             KeyCode::Char('r') => self.refresh(),
             _ => {}
@@ -1311,36 +1278,6 @@ impl App {
             Some(i) => self.select(i),
             None => self.status = "No child commit".into(),
         }
-    }
-
-    fn ask_checkout(&mut self) {
-        let Some(c) = self.snap.commits.get(self.selected) else {
-            return;
-        };
-        let labels = self.snap.refs.get(&c.id);
-        if labels.is_some_and(|ls| ls.iter().any(|l| l.kind == RefKind::Stash)) {
-            self.status = "This is a stash; use `git stash apply` / `pop` to restore it".into();
-            return;
-        }
-        let branch = self
-            .snap
-            .refs
-            .get(&c.id)
-            .and_then(|labels| {
-                // A detached HEAD is labelled "HEAD" too, but it is not a branch
-                labels.iter().find(|l| {
-                    l.kind == RefKind::Local || (l.kind == RefKind::Head && l.name != "HEAD")
-                })
-            })
-            .map(|l| l.name.clone());
-        let prompt = match &branch {
-            Some(b) => format!("Checkout branch '{b}'? (y/N)"),
-            None => format!("Checkout {} (detached HEAD)? (y/N)", c.short),
-        };
-        self.mode = Mode::Confirm {
-            prompt,
-            action: Pending::Checkout { id: c.id, branch },
-        };
     }
 
     /// Copy the commit hash to the clipboard using the OSC 52 terminal escape.
@@ -2181,7 +2118,7 @@ fn inside(r: Rect, x: u16, y: u16, border: u16) -> bool {
 mod tests {
     use super::*;
     use crate::repo::testing::{commit, flow_repo, scratch_dir, with_branches};
-    use crate::repo::{BranchEntry, RefLabel};
+    use crate::repo::{BranchEntry, RefKind, RefLabel};
 
     fn app(name: &str) -> (std::path::PathBuf, App) {
         let (dir, repo) = flow_repo(name);
@@ -2769,14 +2706,7 @@ mod tests {
         };
         // The commits: not the plain key's action (ctrl-q doesn't quit, alt-b opens no
         // picker, ...)
-        for (c, m) in [
-            ('q', ctrl),
-            ('q', alt),
-            ('b', alt),
-            ('/', ctrl),
-            ('j', alt),
-            ('o', ctrl),
-        ] {
+        for (c, m) in [('q', ctrl), ('q', alt), ('b', alt), ('/', ctrl), ('j', alt)] {
             key(&mut app, c, m);
         }
         assert!(!app.quit && matches!(app.mode, Mode::Normal));
@@ -2793,20 +2723,11 @@ mod tests {
         key(&mut app, 'z', ctrl);
         key(&mut app, 'q', alt);
         assert!(!app.diff_fullscreen() && !app.quit);
-        // The checkout prompt for c1: ctrl-y and alt-y cancel, as any other key does
+        // Back to the commits
         press(&mut app, KeyCode::Esc);
         app.focus = Focus::Graph;
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(selected(&app), "c1");
-        for m in [ctrl, alt] {
-            press(&mut app, KeyCode::Char('o'));
-            assert!(matches!(app.mode, Mode::Confirm { .. }));
-            key(&mut app, 'y', m);
-            assert!(matches!(app.mode, Mode::Normal));
-            assert_eq!(app.status, "Cancelled");
-        }
-        let repo = Repository::open(&dir).unwrap();
-        assert_eq!(repo.head().unwrap().name().unwrap(), "refs/heads/main");
         // Ctrl and alt together are AltGr, which types the character: j moves down
         app.focus = Focus::Graph;
         press(&mut app, KeyCode::Char('k'));

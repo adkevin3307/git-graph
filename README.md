@@ -76,10 +76,8 @@ graph that you can browse, search and diff from the keyboard.
   the search.
 - **Walk the history**: first parent, merged parent (repeat `m` to cycle the
   parents of an octopus merge), child, HEAD.
-- **Safe checkout** of the branch at a commit (or a detached HEAD), with
-  confirmation; refuses to overwrite local changes or to check out a branch
-  that another worktree has checked out, and checks everything before any
-  file is touched.
+- **Read-only**: git-graph never changes the repository; `r` reads it again
+  after you change it elsewhere.
 - **Copy a commit hash** to the clipboard via the OSC 52 terminal escape
   (works over SSH in most modern terminals).
 - **Mouse support**: scroll, click commits, files and panes, and drag to
@@ -224,7 +222,6 @@ diff follows the file), and scroll the commit details and the diff.
 | `m` | Merged parent (repeat to cycle through every parent of an octopus merge) |
 | `b` | Branch, tag & stash picker (regex, smart case; `enter` to jump) |
 | `D` | Diff of the whole commit |
-| `o` | Checkout the branch at the commit, or detach HEAD there (asks first; not for stashes) |
 | `y` | Copy the commit hash (OSC 52) |
 
 **Diff** (shown in place of the commits)
@@ -504,7 +501,7 @@ cargo test     # graph layout, file filter, whole file, merge-message parsing, s
 |---|---|
 | `src/graph.rs` | Branch tracing, column assignment, connector rows and drawing (pure, unit-tested) |
 | `src/filter.rs` | File filter: each commit's changed paths, and parents rewritten to the commits shown (pure, unit-tested) |
-| `src/repo.rs` | Loading history, refs and branch specs with git2; the filtered history; commit details, changed paths, diffs, files as of a commit and what it changed in them, checkout |
+| `src/repo.rs` | Loading history, refs and branch specs with git2; the filtered history; commit details, changed paths, diffs, files as of a commit and what it changed in them |
 | `src/highlight.rs` | Syntax colors for whole files: runs bat in the background and reads its colored output |
 | `src/app.rs` | Application state and key/mouse handling |
 | `src/ui.rs` | Rendering with ratatui |

@@ -740,102 +740,95 @@ fn gutter_lines(
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
-    let line = match &app.mode {
-        Mode::Confirm { prompt, .. } => Line::styled(
-            prompt.clone(),
-            Style::new().fg(Color::Black).bg(Color::Yellow),
-        ),
-        _ if !app.status.is_empty() => {
-            Line::styled(format!(" {}", app.status), Style::new().fg(YELLOW))
-        }
-        _ => {
-            // Same order as track and monitor: movement, search, this pane's own
-            // keys, back, then help and quit.
-            let keys: &[(&str, &str)] = if app.whole_file() && app.focus == Focus::Diff {
-                &[
-                    ("j/k", "down/up"),
-                    ("g/G", "top/bottom"),
-                    ("/", "search"),
-                    ("n/N", "next/prev"),
-                    (":", "go to line"),
-                    ("d", "changes"),
-                    ("f", "diff"),
-                    ("z", "zen"),
-                    // Before tab: the first to go when the line is short, keeping z and esc
-                    ("#", "numbers"),
-                    ("tab", "next file"),
-                    ("esc", "back"),
-                    ("?", "help"),
-                    ("q", "quit"),
-                ]
-            } else if app.diff.is_some() && app.focus == Focus::Diff {
-                &[
-                    ("j/k", "down/up"),
-                    ("g/G", "top/bottom"),
-                    ("/", "search"),
-                    ("n/N", "next/prev"),
-                    ("h/l", "left/right"),
-                    ("f", "whole file"),
-                    ("z", "zen"),
-                    ("tab", "next file"),
-                    ("←/→", "panes"),
-                    ("esc", "back"),
-                    ("?", "help"),
-                    ("q", "quit"),
-                ]
-            } else if app.focus == Focus::Commit && app.diff.is_some() {
-                &[
-                    ("j/k", "down/up"),
-                    ("g/G", "top/bottom"),
-                    ("/", "search"),
-                    ("n/N", "next/prev"),
-                    ("←/→", "panes"),
-                    ("esc", "back"),
-                    ("?", "help"),
-                    ("q", "quit"),
-                ]
-            } else if app.focus == Focus::Commit {
-                &[
-                    ("j/k", "down/up"),
-                    ("g/G", "top/bottom"),
-                    ("/", "search"),
-                    ("n/N", "next/prev"),
-                    ("&", "filter"),
-                    ("←/→", "panes"),
-                    ("esc", "back"),
-                    ("?", "help"),
-                    ("q", "quit"),
-                ]
-            } else if app.diff.is_some() {
-                &[
-                    ("j/k", "down/up"),
-                    ("g/G", "top/bottom"),
-                    ("/", "search"),
-                    ("n/N", "next/prev"),
-                    ("enter", "open"),
-                    ("f", "whole file"),
-                    ("z", "zen"),
-                    ("←/→", "panes"),
-                    ("esc", "back"),
-                    ("?", "help"),
-                    ("q", "quit"),
-                ]
-            } else {
-                &[
-                    ("j/k", "down/up"),
-                    ("g/G", "top/bottom"),
-                    ("/", "search"),
-                    ("n/N", "next/prev"),
-                    ("&", "filter"),
-                    ("←/→", "panes"),
-                    ("enter", "open"),
-                    ("b", "branches"),
-                    ("?", "help"),
-                    ("q", "quit"),
-                ]
-            };
-            footer_hints(keys, area.width)
-        }
+    let line = if !app.status.is_empty() {
+        Line::styled(format!(" {}", app.status), Style::new().fg(YELLOW))
+    } else {
+        // Same order as track and monitor: movement, search, this pane's own
+        // keys, back, then help and quit.
+        let keys: &[(&str, &str)] = if app.whole_file() && app.focus == Focus::Diff {
+            &[
+                ("j/k", "down/up"),
+                ("g/G", "top/bottom"),
+                ("/", "search"),
+                ("n/N", "next/prev"),
+                (":", "go to line"),
+                ("d", "changes"),
+                ("f", "diff"),
+                ("z", "zen"),
+                // Before tab: the first to go when the line is short, keeping z and esc
+                ("#", "numbers"),
+                ("tab", "next file"),
+                ("esc", "back"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]
+        } else if app.diff.is_some() && app.focus == Focus::Diff {
+            &[
+                ("j/k", "down/up"),
+                ("g/G", "top/bottom"),
+                ("/", "search"),
+                ("n/N", "next/prev"),
+                ("h/l", "left/right"),
+                ("f", "whole file"),
+                ("z", "zen"),
+                ("tab", "next file"),
+                ("←/→", "panes"),
+                ("esc", "back"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]
+        } else if app.focus == Focus::Commit && app.diff.is_some() {
+            &[
+                ("j/k", "down/up"),
+                ("g/G", "top/bottom"),
+                ("/", "search"),
+                ("n/N", "next/prev"),
+                ("←/→", "panes"),
+                ("esc", "back"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]
+        } else if app.focus == Focus::Commit {
+            &[
+                ("j/k", "down/up"),
+                ("g/G", "top/bottom"),
+                ("/", "search"),
+                ("n/N", "next/prev"),
+                ("&", "filter"),
+                ("←/→", "panes"),
+                ("esc", "back"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]
+        } else if app.diff.is_some() {
+            &[
+                ("j/k", "down/up"),
+                ("g/G", "top/bottom"),
+                ("/", "search"),
+                ("n/N", "next/prev"),
+                ("enter", "open"),
+                ("f", "whole file"),
+                ("z", "zen"),
+                ("←/→", "panes"),
+                ("esc", "back"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]
+        } else {
+            &[
+                ("j/k", "down/up"),
+                ("g/G", "top/bottom"),
+                ("/", "search"),
+                ("n/N", "next/prev"),
+                ("&", "filter"),
+                ("←/→", "panes"),
+                ("enter", "open"),
+                ("b", "branches"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]
+        };
+        footer_hints(keys, area.width)
     };
     f.render_widget(line, area);
 }
@@ -890,7 +883,6 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("m", "merged parent (repeat to cycle)"),
         ("b", "branch, tag & stash picker (regex, smart case)"),
         ("D", "diff of the whole commit"),
-        ("o", "checkout the branch at the commit (or detach)"),
         ("y", "copy the commit hash"),
         ("Diff", ""),
         ("tab / shift-tab", "next / previous file"),
