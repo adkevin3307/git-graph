@@ -868,7 +868,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("& enter (empty)", "remove all filters"),
         (
             "esc",
-            "hide highlights, back to commits, remove the last filter",
+            "hide highlights; in the commits, remove the last filter",
         ),
         ("Commits", ""),
         ("H", "jump to HEAD"),

@@ -920,7 +920,8 @@ impl App {
                 }
             }
             // Esc first hides the search highlights of the pane that has focus (n / N show
-            // them again), then goes back to the commits, then removes the newest file filter.
+            // them again), then in the commits removes the newest file filter. It leaves the
+            // focus where it is.
             KeyCode::Esc
                 if self.focus == Focus::Graph && self.search.is_some() && !self.search_hidden =>
             {
@@ -929,8 +930,7 @@ impl App {
             KeyCode::Esc if self.pane_search(self.focus).is_some_and(|s| !s.hidden) => {
                 self.hide_pane_search(self.focus)
             }
-            KeyCode::Esc if self.focus != Focus::Graph => self.focus = Focus::Graph,
-            KeyCode::Esc => {
+            KeyCode::Esc if self.focus == Focus::Graph => {
                 if let Some(removed) = self.filters.pop() {
                     self.filters_changed();
                     self.status = format!("Filter removed: {}", removed.label());
@@ -2213,16 +2213,19 @@ mod tests {
         add_filter(&mut app, "!notes");
         assert_eq!(summaries(&app), ["Merge branch 'feature'", "f2", "c1"]);
 
-        // esc: the focused pane's search highlights first, then back to the commits, then
-        // the newest filter. The file list has no search of its own here, so esc goes back
-        // to the commits, and then hides their search's highlights.
+        // esc: the focused pane's search highlights first, then in the commits the newest
+        // filter. It leaves the focus where it is: the details and the file list have no
+        // search of their own here, so esc does nothing there.
         press(&mut app, KeyCode::Char('/'));
         // Anchored: "f2" alone also matches inside commit hashes
         type_text(&mut app, "^f2$");
         press(&mut app, KeyCode::Enter);
-        app.focus = Focus::Files;
-        press(&mut app, KeyCode::Esc);
-        assert!(app.focus == Focus::Graph && !app.search_hidden && app.filters.len() == 2);
+        for focus in [Focus::Files, Focus::Commit] {
+            app.focus = focus;
+            press(&mut app, KeyCode::Esc);
+            assert!(app.focus == focus && !app.search_hidden && app.filters.len() == 2);
+        }
+        press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Esc);
         assert!(app.search_hidden && app.filters.len() == 2);
         press(&mut app, KeyCode::Esc);
@@ -2849,9 +2852,11 @@ mod tests {
         press(&mut app, KeyCode::BackTab);
         assert!(app.whole_file() && title(&app).ends_with("src/a.rs  [2/3]"));
         // While it is on, every commit lists all its files: the merge's (esc closes the
-        // file, then goes back to the commits)
+        // file, back to the file list, and ← twice goes to the commits)
         press(&mut app, KeyCode::Esc);
-        press(&mut app, KeyCode::Esc);
+        assert!(app.diff.is_none() && app.focus == Focus::Files);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(selected(&app), "Merge branch 'feature'");
         assert_eq!(

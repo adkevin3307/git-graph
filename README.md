@@ -214,7 +214,7 @@ scroll the commit details and the diff.
 | `&` | Add a file filter: only commits that change a matching file (filters stack) |
 | `&` then `!pattern` | Add a file filter: hide commits that change only matching files |
 | `&` then `enter` (empty) | Remove all filters |
-| `esc` | Hide the focused pane's search highlights, then leave zen, then back to the commits, then remove the last filter |
+| `esc` | Hide the focused pane's search highlights; then, in the commits, remove the last filter |
 
 **Commits**
 
@@ -309,8 +309,8 @@ screen (in the style of snacks.nvim's input):
   change a file whose path matches.
 - Filters stack: each one narrows what the others leave. A pattern starting
   with `!` hides what matches instead (`\!` matches a literal `!`).
-- `enter` on an empty box removes all filters; `esc` removes the newest one,
-  after hiding the search highlights and going back to the commits.
+- `enter` on an empty box removes all filters; `esc` in the commits removes
+  the newest one, once their search highlights are hidden.
 - The commit list's title lists the filters and what they leave, e.g.
   `files: README  75 of 10030 commits`.
 - The search, `n`/`N` and copying with the mouse work on what the filters leave.
