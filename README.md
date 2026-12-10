@@ -376,9 +376,10 @@ All four draw the same frame:
 - The footer lists keys in the same order everywhere: movement, search,
   filter, the tool's most used keys (`?` lists them all), `esc` back where it
   applies, then `? help` and `q quit`.
-  Keys are cyan and their descriptions gray; on a narrow terminal the tool's
-  own keys are dropped first, then `? help`, and a hint is never cut in
-  half. A status message (yellow) replaces the hints until the next key.
+  Keys are cyan and their descriptions gray; on a narrow terminal the hints
+  are dropped from the end of the tool's own keys backwards, so `esc back`,
+  `? help` and `q quit` stay the longest, and a hint is never cut in half. A
+  status message (yellow) replaces the hints until the next key.
 - The mouse is captured, so the wheel scrolls and a drag selects text.
   `--no-mouse` leaves it to the terminal and asks for alternate scroll mode,
   so the wheel still scrolls where the terminal supports it.

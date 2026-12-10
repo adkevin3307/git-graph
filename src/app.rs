@@ -2759,7 +2759,9 @@ mod tests {
         press(&mut app, KeyCode::Char('f'));
         app.status.clear();
         let whole = footer(&mut app);
-        assert!(whole.ends_with("  f diff  z zen  tab next file  esc back  ? help  q quit"));
+        assert!(
+            whole.ends_with("  f diff  z zen  # numbers  tab next file  esc back  ? help  q quit")
+        );
         // z: the diff alone, the same footer; z again: back
         press(&mut app, KeyCode::Char('z'));
         assert!(app.diff_fullscreen());
