@@ -2844,7 +2844,7 @@ mod tests {
         app.status.clear();
         let whole = footer(&mut app);
         assert!(
-            whole.ends_with("  f diff  z zen  # numbers  tab next file  esc back  ? help  q quit")
+            whole.ends_with("  h/l left/right  : go to line  d changes  f diff  z zen  # numbers  tab next file  ? help")
         );
         // z: the diff alone, the same footer; z again: back
         press(&mut app, KeyCode::Char('z'));
@@ -2953,21 +2953,55 @@ mod tests {
                 app.diff = None;
                 let list = footer(&mut app);
                 assert!(list.contains(hint), "{width}: {list}");
-                assert!(
-                    list.ends_with("esc back  ? help  q quit"),
-                    "{width}: {list}"
-                );
+                assert!(list.ends_with("  ? help"), "{width}: {list}");
                 // Beside a diff, z zen too
                 press(&mut app, KeyCode::Enter);
                 app.focus = Focus::Files;
                 let list = footer(&mut app);
                 assert!(list.contains(hint), "{width}: {list}");
                 assert!(list.contains("  z zen  "), "{width}: {list}");
-                assert!(
-                    list.ends_with("esc back  ? help  q quit"),
-                    "{width}: {list}"
-                );
+                assert!(list.ends_with("  ? help"), "{width}: {list}");
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn footers_leave_esc_and_q_out_and_list_more_in_half_a_wide_window() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = app("app-footers");
+        app.bat = None;
+        for width in [124, 127] {
+            let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
+            let mut footer =
+                |app: &mut App| draw(app, &mut term).pop().unwrap().trim_end().to_string();
+            app.focus = Focus::Graph;
+            let commits = footer(&mut app);
+            assert!(
+                commits.ends_with("  enter open  a all  b branches  ? help"),
+                "{width}: {commits}"
+            );
+            app.focus = Focus::Files;
+            let files = footer(&mut app);
+            assert!(
+                files.contains("  a all  & filter  b branches  "),
+                "{width}: {files}"
+            );
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Char('f'));
+            app.status.clear();
+            let whole = footer(&mut app);
+            assert!(
+                whole.ends_with("  h/l left/right  : go to line  d changes  f diff  z zen  ? help"),
+                "{width}: {whole}"
+            );
+            for line in [&commits, &files, &whole] {
+                assert!(!line.contains("esc back") && !line.contains("q quit"));
+                assert!(line.ends_with("  ? help"));
+            }
+            press(&mut app, KeyCode::Esc);
+            assert!(app.diff.is_none());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -324,7 +324,7 @@ The screen is drawn in this frame:
 │ content                                                                       █
 │                                                                               ║
 ╰──────────────────────────────────────────────────────────────────────────────╯
- j/k down/up  g/G top/bottom  / search  n/N next/prev  & filter  more keys…  esc back  ? help  q quit
+ j/k down/up  g/G top/bottom  / search  n/N next/prev  & filter  more keys…  ? help
 ```
 
 - The header starts with `git-graph` on a cyan badge, then the repository
@@ -336,12 +336,12 @@ The screen is drawn in this frame:
   the border's color (cyan when the panel is focused). Nothing is drawn over
   the bottom border.
 - The footer lists keys in the same order on every screen: movement,
-  search, filter, the screen's most used keys (`?` lists them all), `esc`
-  back where it applies, then `? help` and `q quit`. Keys are cyan and their
+  search, filter, the screen's most used keys, then `? help`, which lists
+  them all; `esc` (back) and `q` (quit) are left out. Keys are cyan and their
   descriptions gray; on a narrow terminal the hints are dropped from the end
-  of the screen's own keys backwards, so `esc back`, `? help` and `q quit`
-  stay the longest, and a hint is never cut in half. A status message
-  (yellow) replaces the hints until the next key.
+  of the screen's own keys backwards, so `? help` stays the longest, and a
+  hint is never cut in half. A status message (yellow) replaces the hints
+  until the next key.
 - The mouse is captured, so the wheel scrolls and a drag selects text.
   `--no-mouse` leaves it to the terminal and asks for alternate scroll mode,
   so the wheel still scrolls where the terminal supports it.
