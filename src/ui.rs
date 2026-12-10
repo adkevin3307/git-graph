@@ -900,7 +900,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("z", "zen: maximize / restore"),
         (
             "esc",
-            "hide its search highlights, then back to the commits",
+            "hide its search highlights, leave zen, back to the commits",
         ),
         ("Input box", ""),
         ("←/→ home/end ctrl-a/e", "move the cursor"),

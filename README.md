@@ -213,7 +213,7 @@ diff follows the file), and scroll the commit details and the diff.
 | `&` | Add a file filter: only commits that change a matching file (filters stack) |
 | `&` then `!pattern` | Add a file filter: hide commits that change only matching files |
 | `&` then `enter` (empty) | Remove all filters |
-| `esc` | Hide the focused pane's search highlights, then back to the commits, then remove the last filter |
+| `esc` | Hide the focused pane's search highlights, then leave zen, then back to the commits, then remove the last filter |
 
 **Commits**
 
@@ -237,7 +237,7 @@ diff follows the file), and scroll the commit details and the diff.
 | `:` | Go to line number (whole file) |
 | `d` | Show what the commit changed, removed lines included (whole file) |
 | `z` | Zen: maximize / restore |
-| `esc` | Hide its search highlights, then back to the commits |
+| `esc` | Hide its search highlights, then leave zen, then back to the commits |
 
 **Input box** (the `/`, `&` and `:` boxes and the branch picker)
 

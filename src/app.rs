@@ -974,6 +974,8 @@ impl App {
             KeyCode::Esc if self.pane_search(self.focus).is_some_and(|s| !s.hidden) => {
                 return self.hide_pane_search(self.focus);
             }
+            // then leaves zen (z), and only then closes the diff
+            KeyCode::Esc if self.diff_fullscreen() => return self.diff_maximized = false,
             KeyCode::Esc => return self.close_diff(),
             // The search is in the pane that has focus: the diff, the file list or the
             // commit's details
@@ -2768,6 +2770,46 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         assert!(app.diff.is_none());
         assert!(!footer(&mut app).contains("z zen"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn esc_in_zen_hides_the_highlights_then_leaves_zen_then_closes_the_diff() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = code_app("app-zen-esc");
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        // The diff of src/a.rs in zen, searched
+        app.focus = Focus::Files;
+        app.file_selected = 1;
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('z'));
+        draw(&mut app, &mut term);
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "changed");
+        press(&mut app, KeyCode::Enter);
+        draw(&mut app, &mut term);
+        assert!(app.diff_fullscreen() && !app.diff_search.as_ref().unwrap().hidden);
+        // esc: the highlights go, zen stays
+        press(&mut app, KeyCode::Esc);
+        assert!(app.diff_fullscreen() && app.diff_search.as_ref().unwrap().hidden);
+        // esc: zen goes, the diff stays, with focus
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.diff_fullscreen() && app.diff.is_some() && app.focus == Focus::Diff);
+        let screen = draw(&mut app, &mut term);
+        assert!(screen.iter().any(|r| r.contains("╭ Commit")));
+        assert!(screen.iter().any(|r| r.contains("╭ Files")));
+        // esc: back to the commits
+        press(&mut app, KeyCode::Esc);
+        assert!(app.diff.is_none());
+        // The same from the whole file: zen first
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::Char('z'));
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.diff_fullscreen() && app.whole_file());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.diff.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
