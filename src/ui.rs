@@ -564,13 +564,13 @@ fn draw_files(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
             Color::Rgb(35, 38, 45)
         }))
         .highlight_symbol(if focused { "▶ " } else { "  " });
-    // In the whole-commit diff no single file is current.
-    let selected = match &app.diff {
-        Some(diff) => diff.file_index,
-        None => Some(app.file_selected),
-    };
+    // The file shown, or else the one selected
+    let selected = app
+        .diff
+        .as_ref()
+        .map_or(app.file_selected, |d| d.file_index);
     let mut state = ListState::default()
-        .with_selected(selected)
+        .with_selected(Some(selected))
         .with_offset(app.files_offset);
     let files = d.files.len();
     f.render_stateful_widget(list, area, &mut state);
@@ -901,7 +901,6 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("p/c", "first parent / child"),
         ("m", "merged parent (repeat to cycle)"),
         ("b", "branch, tag & stash picker (regex, smart case)"),
-        ("D", "diff of the whole commit"),
         ("a", "file list: all the files at the commit / changed ones"),
         ("y", "copy the commit hash"),
         ("Diff", ""),

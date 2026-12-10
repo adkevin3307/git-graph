@@ -918,22 +918,17 @@ fn tree_entry(
     Some(entry)
 }
 
-fn diff_for<'r>(repo: &'r Repository, id: Oid, pathspec: Option<&str>) -> Result<git2::Diff<'r>> {
+/// The commit's diff against its first parent, renames found.
+fn diff_for(repo: &Repository, id: Oid) -> Result<git2::Diff<'_>> {
     let commit = repo.find_commit(id)?;
-    let mut opts = DiffOptions::new();
-    if let Some(p) = pathspec {
-        opts.pathspec(p).disable_pathspec_match(true);
-    }
-    let mut diff = diff_with_parent(repo, &commit, &mut opts)?;
-    if pathspec.is_none() {
-        diff.find_similar(Some(DiffFindOptions::new().renames(true)))?;
-    }
+    let mut diff = diff_with_parent(repo, &commit, &mut DiffOptions::new())?;
+    diff.find_similar(Some(DiffFindOptions::new().renames(true)))?;
     Ok(diff)
 }
 
 pub fn detail(repo: &Repository, id: Oid) -> Result<CommitDetail> {
     let commit = repo.find_commit(id)?;
-    let diff = diff_for(repo, id, None)?;
+    let diff = diff_for(repo, id)?;
     let mut files = Vec::new();
     for (i, delta) in diff.deltas().enumerate() {
         let status = match delta.status() {
@@ -1076,12 +1071,9 @@ fn single_file_diff<'r>(repo: &'r Repository, id: Oid, f: &FileChange) -> Result
     Ok(d)
 }
 
-/// Diff of a single file (or the whole commit when `path` is None).
-pub fn file_diff(repo: &Repository, id: Oid, path: Option<&FileChange>) -> Result<Vec<DiffLine>> {
-    let diff = match path {
-        Some(f) => single_file_diff(repo, id, f)?,
-        None => diff_for(repo, id, None)?,
-    };
+/// Diff of one file of the commit.
+pub fn file_diff(repo: &Repository, id: Oid, f: &FileChange) -> Result<Vec<DiffLine>> {
+    let diff = single_file_diff(repo, id, f)?;
     let mut lines = Vec::new();
     let header = |text| DiffLine {
         kind: DiffKind::Header,
@@ -1850,7 +1842,7 @@ mod file_tests {
         );
 
         // The diff lines know their line numbers on both sides
-        let lines = file_diff(&repo, c2, Some(file(&detail, "f.txt"))).unwrap();
+        let lines = file_diff(&repo, c2, file(&detail, "f.txt")).unwrap();
         let numbered: Vec<(Option<u32>, Option<u32>, &str)> = lines
             .iter()
             .filter(|l| l.kind != DiffKind::Header && l.kind != DiffKind::Hunk)
@@ -1996,20 +1988,16 @@ mod file_tests {
             changed_paths(&repo, stash).unwrap(),
             ["a.txt", "new/x.txt", "u.txt"]
         );
-        // with their diffs, one by one and in the whole diff, and shown whole
+        // with their diffs, and shown whole
         let u = file(&d, "u.txt");
-        assert!(
-            file_diff(&repo, stash, Some(u))
-                .unwrap()
-                .iter()
-                .any(|l| l.text == "+u")
-        );
-        assert!(
-            file_diff(&repo, stash, None)
-                .unwrap()
-                .iter()
-                .any(|l| l.text == "+x")
-        );
+        for (f, added) in [(u, "+u"), (file(&d, "new/x.txt"), "+x")] {
+            assert!(
+                file_diff(&repo, stash, f)
+                    .unwrap()
+                    .iter()
+                    .any(|l| l.text == added)
+            );
+        }
         let at = file_at(&repo, stash, u).unwrap();
         assert_eq!(at.content, FileContent::Text("u\n".into()));
         assert_eq!(at.marks, [Mark::Added]);
