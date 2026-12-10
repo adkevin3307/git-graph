@@ -574,9 +574,7 @@ impl Snapshot {
 /// renamed file gives both its names.
 pub fn changed_paths(repo: &Repository, id: Oid) -> Result<Vec<String>> {
     let commit = repo.find_commit(id)?;
-    let tree = commit.tree()?;
-    let parent_tree = commit.parent(0).ok().map(|p| p.tree()).transpose()?;
-    let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+    let diff = diff_with_parent(repo, &commit, &mut DiffOptions::new())?;
     let mut paths: Vec<String> = Vec::new();
     for delta in diff.deltas() {
         for file in [delta.old_file(), delta.new_file()] {
@@ -792,15 +790,48 @@ fn primary_branch(repo: &Repository, explicit: Option<&str>) -> Result<Option<St
     }
 }
 
-fn diff_for<'r>(repo: &'r Repository, id: Oid, pathspec: Option<&str>) -> Result<git2::Diff<'r>> {
-    let commit = repo.find_commit(id)?;
+/// The commit with the untracked files a stash saved (`git stash -u` or `-a`): its third
+/// parent, a commit of their own without parents.
+fn stash_untracked<'r>(commit: &git2::Commit<'r>) -> Option<git2::Commit<'r>> {
+    let untracked = commit.parent(2).ok()?;
+    (commit.parent_count() == 3
+        && untracked.parent_count() == 0
+        && untracked
+            .summary_bytes()
+            .is_some_and(|s| s.starts_with(b"untracked files on ")))
+    .then_some(untracked)
+}
+
+/// What `commit` changes against its first parent, with `opts`. The untracked files a
+/// stash saved are added files, as `git stash show -u` shows them: they are put with the
+/// stash's other files in an index in memory, so nothing is written to the repository.
+fn diff_with_parent<'r>(
+    repo: &'r Repository,
+    commit: &git2::Commit<'r>,
+    opts: &mut DiffOptions,
+) -> Result<git2::Diff<'r>> {
     let tree = commit.tree()?;
     let parent_tree = commit.parent(0).ok().map(|p| p.tree()).transpose()?;
+    let Some(untracked) = stash_untracked(commit) else {
+        return Ok(repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(opts))?);
+    };
+    let mut files = git2::Index::new()?;
+    files.read_tree(&tree)?;
+    let mut saved = git2::Index::new()?;
+    saved.read_tree(&untracked.tree()?)?;
+    for entry in saved.iter() {
+        files.add(&entry)?;
+    }
+    Ok(repo.diff_tree_to_index(parent_tree.as_ref(), Some(&files), Some(opts))?)
+}
+
+fn diff_for<'r>(repo: &'r Repository, id: Oid, pathspec: Option<&str>) -> Result<git2::Diff<'r>> {
+    let commit = repo.find_commit(id)?;
     let mut opts = DiffOptions::new();
     if let Some(p) = pathspec {
         opts.pathspec(p).disable_pathspec_match(true);
     }
-    let mut diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))?;
+    let mut diff = diff_with_parent(repo, &commit, &mut opts)?;
     if pathspec.is_none() {
         diff.find_similar(Some(DiffFindOptions::new().renames(true)))?;
     }
@@ -947,9 +978,7 @@ fn single_file_diff<'r>(repo: &'r Repository, id: Oid, f: &FileChange) -> Result
         opts.pathspec(old.as_slice());
     }
     let commit = repo.find_commit(id)?;
-    let parent_tree = commit.parent(0).ok().map(|p| p.tree()).transpose()?;
-    let mut d =
-        repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&commit.tree()?), Some(&mut opts))?;
+    let mut d = diff_with_parent(repo, &commit, &mut opts)?;
     d.find_similar(Some(DiffFindOptions::new().renames(true)))?;
     Ok(d)
 }
@@ -1674,6 +1703,95 @@ mod file_tests {
                 (None, Some(2), "+B"),
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// How many files there are under `dir`, folders included.
+    fn files_under(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries.flatten().map(|e| 1 + files_under(&e.path())).sum()
+        })
+    }
+
+    #[test]
+    fn a_stash_lists_the_untracked_files_it_saved() {
+        let dir = scratch_dir("stash-untracked");
+        let mut repo = Repository::init(&dir).unwrap();
+        let c1 = commit(
+            &repo,
+            &[],
+            &[("a.txt", Some("a\n")), ("b.txt", Some("b\n"))],
+            1,
+            "c1",
+        );
+        repo.branch("main", &repo.find_commit(c1).unwrap(), true)
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        // A change to a.txt, and two files git doesn't track yet
+        std::fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        std::fs::create_dir(dir.join("new")).unwrap();
+        std::fs::write(dir.join("new/x.txt"), "x\n").unwrap();
+        std::fs::write(dir.join("u.txt"), "u\n").unwrap();
+        let sig = git2::Signature::new("t", "t@example.com", &git2::Time::new(120, 0)).unwrap();
+        let stash = repo
+            .stash_save2(&sig, Some("wip"), Some(git2::StashFlags::INCLUDE_UNTRACKED))
+            .unwrap();
+        let objects = files_under(&dir.join(".git/objects"));
+
+        // Listed as git stash show -u lists them
+        let d = detail(&repo, stash).unwrap();
+        let files: Vec<(char, &str, usize)> = d
+            .files
+            .iter()
+            .map(|f| (f.status, f.path.as_str(), f.added))
+            .collect();
+        assert_eq!(
+            files,
+            [('M', "a.txt", 1), ('A', "new/x.txt", 1), ('A', "u.txt", 1)]
+        );
+        assert_eq!(
+            changed_paths(&repo, stash).unwrap(),
+            ["a.txt", "new/x.txt", "u.txt"]
+        );
+        // with their diffs, one by one and in the whole diff, and shown whole
+        let u = file(&d, "u.txt");
+        assert!(
+            file_diff(&repo, stash, Some(u))
+                .unwrap()
+                .iter()
+                .any(|l| l.text == "+u")
+        );
+        assert!(
+            file_diff(&repo, stash, None)
+                .unwrap()
+                .iter()
+                .any(|l| l.text == "+x")
+        );
+        let at = file_at(&repo, stash, u).unwrap();
+        assert_eq!(at.content, FileContent::Text("u\n".into()));
+        assert_eq!(at.marks, [Mark::Added]);
+        // Nothing was written to the repository to put them together
+        assert_eq!(files_under(&dir.join(".git/objects")), objects);
+
+        // A merge of three that only looks like a stash keeps its own files
+        let root = commit(&repo, &[], &[("r.txt", Some("r\n"))], 3, "untracked: no");
+        let b = commit(&repo, &[c1], &[("b.txt", Some("b2\n"))], 4, "b");
+        let m = commit(
+            &repo,
+            &[c1, b, root],
+            &[("b.txt", Some("b2\n"))],
+            5,
+            "Merge",
+        );
+        let files: Vec<String> = detail(&repo, m)
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        assert_eq!(files, ["b.txt"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
