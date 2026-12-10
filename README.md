@@ -63,7 +63,7 @@ graph that you can browse, search and diff from the keyboard.
   names, or the commit's details, its files, the diff or the whole file.
   Regex with smart case, matches highlighted and the first one shown while
   you type, `n`/`N` to step through them and `esc` to hide the highlights.
-  See [Shared search](#shared-search).
+  See [Search](#search).
 - **Filter by file**: `&` shows only the commits that change a file whose
   path matches (regex, smart case), with the graph drawn again over just
   those commits, like `git log -- <path>`. See
@@ -175,16 +175,14 @@ effect once the graph is shown.
 
 On terminals narrower than 120 columns the side panes move below the graph.
 The commit list, the file list and the diff show a scrollbar on their right
-border when they don't fit, as in track and monitor.
+border when they don't fit.
 The focused pane has a highlighted border; `←`/`→` move focus through
 **graph → commit → files → diff**, as in git-igitt.
 
 ## Keys
 
 Press `?` in the app for this list (`j`/`k` or the wheel scroll it when it
-doesn't fit; any other key closes it). The keys and their wording are the
-same in track, monitor, git-graph and claude-sessions (see the shared key
-guideline below).
+doesn't fit; any other key closes it).
 
 What `j`/`k`, `g`/`G` and paging do depends on the focused pane (`←`/`→`
 move focus): they move the selection in the commit and file lists (a shown
@@ -266,45 +264,12 @@ diff follows the file), and scroll the commit details and the diff.
 | `?` | Help |
 | `q`, `ctrl-c` | Quit |
 
-### Shared key guideline
+### Search
 
-`track`, `monitor`, `git-graph` and `claude-sessions` follow one key
-guideline, so the same keys do the same thing in all four:
-
-| Key | Meaning |
-|---|---|
-| `j`/`k`, `↓`/`↑` | Down / up |
-| `ctrl-d`/`ctrl-u` | Half page down / up |
-| `PgDn`/`PgUp`, `ctrl-f`/`ctrl-b` | Page down / up |
-| `g`/`G` | Top / bottom |
-| `h`/`l` | Left / right 4 columns |
-| `H`/`L` | Left / right half a page |
-| `home`/`end` | Line start / end (not top / bottom) |
-| `:` | Go to line number (track, monitor, and git-graph's whole files) |
-| `/`, `n`/`N` | Search what the focused pane shows (regex, smart case), next / previous match |
-| `&` | Filter: show only what matches (lines; in git-graph the commits that change a matching file, in claude-sessions the sessions); `&` again narrows, `!pattern` hides |
-| `esc` | Hide the focused pane's search highlights, then go back, then remove the newest filter |
-| `w` | Toggle wrap (track, monitor) |
-| `#` | Toggle line numbers (track, monitor, and git-graph's whole files) |
-| `d` | Show what changed: since the previous run (monitor), or what the commit changed (git-graph's whole files) |
-| `r` | Refresh: redraw the screen, and run the command again (monitor), reload the repository (git-graph) or read the sessions again (claude-sessions) |
-| `?` | Help, in the same window everywhere (`j`/`k` or the wheel scroll it; any other key closes it) |
-| `q`, `ctrl-c` | Quit (in an input box, `ctrl-c` cancels it like `esc`) |
-| mouse wheel | Scroll (`ctrl` + wheel: faster) |
-| mouse drag | Select text and copy it with OSC 52 on release (up to 512 KB) |
-| shift + drag | The terminal's own selection |
-
-Other keys are specific to one tool, and no key just repeats another one.
-In `git-graph`'s commit list, which doesn't scroll sideways, `H` jumps to
-HEAD.
-
-### Shared search
-
-`/` searches what the pane with focus shows, the pane `j`/`k` move: `track`'s
-log, `monitor`'s output, `git-graph`'s commits, commit details, file list,
-diff or whole file, and `claude-sessions`' sessions, preview or clean mode's
-list. Each pane keeps its own search. It opens the same small input box near
-the top of the screen in all four (in the style of snacks.nvim's input):
+`/` searches what the pane with focus shows, the pane `j`/`k` move: the
+commits, the commit details, the file list, or the diff or whole file. Each
+pane keeps its own search. It opens a small input box near the top of the
+screen (in the style of snacks.nvim's input):
 
 ```
           ╭───────────────────── Search ─────────────────────╮
@@ -323,67 +288,63 @@ the top of the screen in all four (in the style of snacks.nvim's input):
   `ctrl-u`/`ctrl-w` delete to the start / the previous word, `↑`/`↓` browse
   earlier searches, and `backspace` on an empty box closes it.
 - `n`/`N` move to the next / previous match. The current match's line is
-  highlighted (in a list it is the selected item: `git-graph`'s commit or
-  file, `claude-sessions`' session or clean mode's item), and the view only
-  scrolls when the match is off screen, keeping 3 lines of context. Scroll
-  the current match out of view and `n`/`N` start from the screen instead.
+  highlighted (in a list it is the selected item: the commit or the file),
+  and the view only scrolls when the match is off screen, keeping 3 lines of
+  context. Scroll the current match out of view and `n`/`N` start from the
+  screen instead.
 - The searched pane's title shows the search and the current match, e.g.
   `/error  3/12`.
 - Matches are highlighted in black on yellow. `esc` hides the highlights but
   keeps the search (the title then says `hidden`), like vim's `:noh`; `n`/`N`
   show them again and jump to the next / previous match.
 
-### Shared filter
+### Filter
 
 `&` opens the same input box, titled Filter, and adds a filter:
 
 - A filter is a pattern like a search's: a regular expression with smart
-  case, matched literally when it is invalid. track and monitor keep the lines
-  that match; git-graph keeps the commits that change a file whose path
-  matches; claude-sessions keeps the sessions whose title, first prompt,
-  folder, branch or id matches.
+  case, matched literally when it is invalid. It keeps the commits that
+  change a file whose path matches.
 - Filters stack: each one narrows what the others leave. A pattern starting
   with `!` hides what matches instead (`\!` matches a literal `!`).
 - `enter` on an empty box removes all filters; `esc` removes the newest one,
-  after hiding the search highlights and going back.
-- The main panel's title lists the filters and what they leave, e.g.
-  `filter: error & !debug  8 of 120 lines`
-  (git-graph: `files: README  75 of 10030 commits`, claude-sessions:
-  `filter: api  3 of 6 sessions`).
+  after hiding the search highlights and going back to the commits.
+- The commit list's title lists the filters and what they leave, e.g.
+  `files: README  75 of 10030 commits`.
 - The search, `n`/`N` and copying with the mouse work on what the filters leave.
 
-### Shared screen layout
+### Screen layout
 
-All four draw the same frame:
+The screen is drawn in this frame:
 
 ```
- tool  what it shows  state · flags that are on              tool-specific info
+ git-graph  what it shows  state                                      more info
 ╭ Panel  details ─────────────────────────────────────── /search  current/total ╮
 │ content                                                                       █
 │                                                                               ║
 ╰──────────────────────────────────────────────────────────────────────────────╯
- j/k down/up  g/G top/bottom  / search  n/N next/prev  & filter  tool keys…  esc back  ? help  q quit
+ j/k down/up  g/G top/bottom  / search  n/N next/prev  & filter  more keys…  esc back  ? help  q quit
 ```
 
-- The header starts with the tool's name on a cyan badge, then what it shows
-  (cut short with `…` when space runs out), its state, and the flags that
-  are on (e.g. `wrap`, `diff · bell · wrap`). The tool-specific info on the
-  right appears when everything fits.
+- The header starts with `git-graph` on a cyan badge, then the repository
+  (cut short with `…` when space runs out) and its state, e.g.
+  `on master  trunk: master`. The selected commit's place on the right, e.g.
+  `40/1942`, appears when everything fits.
 - Panels have rounded borders; the focused one is cyan.
 - A panel whose content doesn't fit has a scrollbar on its right border, in
   the border's color (cyan when the panel is focused). Nothing is drawn over
   the bottom border.
-- The footer lists keys in the same order everywhere: movement, search,
-  filter, the tool's most used keys (`?` lists them all), `esc` back where it
-  applies, then `? help` and `q quit`.
-  Keys are cyan and their descriptions gray; on a narrow terminal the hints
-  are dropped from the end of the tool's own keys backwards, so `esc back`,
-  `? help` and `q quit` stay the longest, and a hint is never cut in half. A
-  status message (yellow) replaces the hints until the next key.
+- The footer lists keys in the same order on every screen: movement,
+  search, filter, the screen's most used keys (`?` lists them all), `esc`
+  back where it applies, then `? help` and `q quit`. Keys are cyan and their
+  descriptions gray; on a narrow terminal the hints are dropped from the end
+  of the screen's own keys backwards, so `esc back`, `? help` and `q quit`
+  stay the longest, and a hint is never cut in half. A status message
+  (yellow) replaces the hints until the next key.
 - The mouse is captured, so the wheel scrolls and a drag selects text.
   `--no-mouse` leaves it to the terminal and asks for alternate scroll mode,
   so the wheel still scrolls where the terminal supports it.
-- However the tool ends (`q`, `ctrl-c`, a termination signal from outside
+- However git-graph ends (`q`, `ctrl-c`, a termination signal from outside
   such as `kill` or closing the terminal or tmux pane, or a crash), the
   terminal is restored: normal screen, cursor, keyboard and mouse.
 - Double-width characters (Chinese, Japanese, Korean) stay whole, including
@@ -395,10 +356,10 @@ All four draw the same frame:
 Drag over a pane (commits, commit details, files or diff) to select text;
 the selection stays within the pane where it started. Dragging past the top
 or bottom edge scrolls the commit details and the diff. When you release the
-button, the text is copied to the system clipboard with OSC 52, like `y`
-does for a commit hash; in the diff and a whole file, whole lines are copied
-even when they are scrolled sideways, and a whole file's line numbers are left
-out. Inside tmux, run `tmux set -s set-clipboard on`.
+button, the text is copied to the system clipboard with OSC 52 (up to
+512 KB), like `y` does for a commit hash; in the diff and a whole file, whole
+lines are copied even when they are scrolled sideways, and a whole file's line
+numbers are left out. Inside tmux, run `tmux set -s set-clipboard on`.
 
 Shift + drag (Option + drag in iTerm2) still gives your terminal's own
 selection, or start `git-graph --no-mouse` to leave the mouse to the
@@ -515,8 +476,8 @@ screen. `f` in the file list opens the selected file whole directly.
 - **`/`** searches the file as shown (with `d`, the removed lines too), and
   `n`/`N` step through the matches, as in the diff and the other panes.
 - **Line numbers** are on from the start, and **`#`** turns them off and on.
-  **`:`** goes to a line, as in track and monitor: the line goes to the middle
-  of the screen, and the numbers stay on the left when scrolling sideways.
+  **`:`** goes to a line: the line goes to the middle of the screen, and the
+  numbers stay on the left when scrolling sideways.
 - **`d`** shows what the commit changed, like a diff with the whole file
   around it: the lines it removed appear where they were, grayed out, with a
   red `▌` and no line number, and a green `▌` marks the lines it added or
@@ -546,27 +507,18 @@ cargo test     # graph layout, file filter, whole file, merge-message parsing, s
 | `src/app.rs` | Application state and key/mouse handling |
 | `src/ui.rs` | Rendering with ratatui |
 | `src/selection.rs` | Mouse text selection and copying |
-| `src/input.rs` | Search box line editor and history (shared) |
-| `src/matcher.rs` | Smart-case regex search patterns (shared) |
+| `src/input.rs` | Search box line editor and history |
+| `src/matcher.rs` | Smart-case regex search patterns |
 | `src/main.rs` | Command-line options, the event loop, `--print` |
-| `src/terminal.rs` | Entering and restoring the terminal, panics, OSC 52 copying (shared) |
-| `src/signals.rs` | Quitting cleanly on termination signals (shared) |
+| `src/terminal.rs` | Entering and restoring the terminal, panics, OSC 52 copying |
+| `src/signals.rs` | Quitting cleanly on termination signals |
 
 `git-graph --print` is handy for checking layout changes: it prints the same
 graph the TUI shows, including connector rows.
 
 ### Code style
 
-track, monitor, git-graph and claude-sessions share one code style, so a
-change can be carried between them:
-
-- `rustfmt.toml` is the same in all four; run `cargo fmt` before committing.
+- Run `cargo fmt` (set up in `rustfmt.toml`) before committing.
 - `cargo clippy --all-targets` must report nothing, and `cargo test` must pass.
-- `src/input.rs` (line editor and history) and `src/matcher.rs` (smart-case
-  regex search) are identical copies; change them in all four together.
-- The same `[profile.release]` (LTO, one codegen unit, stripped) and
-  `rust-version = "1.88"`; dependencies are listed alphabetically, with the
-  same versions where they overlap.
-- The tools' own versions (`version` in `Cargo.toml`) keep the same major
-  and minor numbers; only the patch number may differ. A new minor or major
-  version is released in all four together, each at patch 0.
+- `[profile.release]` builds with LTO and one codegen unit and strips the
+  binary; `rust-version = "1.88"`; dependencies are listed alphabetically.
