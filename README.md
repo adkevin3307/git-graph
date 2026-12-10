@@ -69,8 +69,9 @@ graph that you can browse, search and diff from the keyboard.
   those commits, like `git log -- <path>`. See
   [Filtering by file](#filtering-by-file).
 - **Stashes** appear as `stash@{n}` commits hanging off the commit they were
-  made on, with their changed files and diff, the untracked files saved by
-  `git stash -u` included (hide them with `--no-stash`).
+  made on, even one that no branch has any more. They come with their changed
+  files and diff, the untracked files saved by `git stash -u` included (hide
+  them with `--no-stash`).
 - **Branch, tag & stash picker** that filters with a regex (smart case), like
   the search.
 - **Walk the history**: first parent, merged parent (repeat `m` to cycle the

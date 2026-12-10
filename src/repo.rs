@@ -283,6 +283,13 @@ pub fn load(repo: &Repository, opts: &LoadOptions) -> Result<Snapshot> {
         }
         true
     })?;
+    // The commits stashes were made on, which a deleted branch leaves to them alone: the
+    // stashes hang off them rather than off nothing
+    if opts.all && opts.stash {
+        for base in stash_bases(repo) {
+            let _ = walk.push(base);
+        }
+    }
     for labels in refs.values_mut() {
         labels.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
     }
@@ -671,6 +678,17 @@ fn parse_merge(summary: &str) -> (Option<String>, Vec<String>) {
         .map(str::to_string)
         .collect();
     (into, merged)
+}
+
+/// The commits the stash entries were made on (their first parents).
+fn stash_bases(repo: &Repository) -> Vec<Oid> {
+    let Ok(reflog) = repo.reflog("refs/stash") else {
+        return Vec::new();
+    };
+    reflog
+        .iter()
+        .filter_map(|e| repo.find_commit(e.id_new()).ok()?.parent_id(0).ok())
+        .collect()
 }
 
 /// Insert the stash entries (newest first: stash@{0}, stash@{1}, ...) into
@@ -1370,6 +1388,70 @@ mod tests {
 
     fn summaries(snap: &Snapshot) -> Vec<&str> {
         snap.commits.iter().map(|c| c.summary.as_str()).collect()
+    }
+
+    /// The graph as `--print` draws it, without the trailing spaces.
+    fn drawn(snap: &Snapshot) -> Vec<String> {
+        snap.rows
+            .iter()
+            .map(|r| r.cells.iter().map(graph::Cell::ch).collect::<String>())
+            .map(|s| s.trim_end().to_string())
+            .collect()
+    }
+
+    /// Stashes `path` changed to `content` on branch `branch` (made at `tip` and checked
+    /// out for it) at `minute`, then checks out `main` again.
+    fn stash_on(
+        repo: &mut Repository,
+        branch: &str,
+        tip: Oid,
+        (path, content): (&str, &str),
+        minute: i64,
+    ) -> Oid {
+        repo.branch(branch, &repo.find_commit(tip).unwrap(), true)
+            .unwrap();
+        repo.set_head(&format!("refs/heads/{branch}")).unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        std::fs::write(repo.workdir().unwrap().join(path), content).unwrap();
+        let sig =
+            git2::Signature::new("t", "t@example.com", &git2::Time::new(minute * 60, 0)).unwrap();
+        let stash = repo.stash_save2(&sig, Some("wip"), None).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        stash
+    }
+
+    #[test]
+    fn a_stash_on_a_deleted_branch_brings_the_commit_it_was_made_on() {
+        let (dir, mut repo) = flow_repo("stash-base");
+        // e1 on tmp, which forks from main's tip c4, is stashed on and then deleted
+        let c4 = repo.refname_to_id("refs/heads/main").unwrap();
+        let e1 = commit(&repo, &[c4], &[("e.txt", Some("e\n"))], 9, "e1");
+        let stash = stash_on(&mut repo, "tmp", e1, ("e.txt", "e2\n"), 10);
+        repo.find_branch("tmp", BranchType::Local)
+            .unwrap()
+            .delete()
+            .unwrap();
+
+        let snap = load(
+            &repo,
+            &LoadOptions {
+                stash: true,
+                ..opts()
+            },
+        )
+        .unwrap();
+        assert_eq!(snap.commits[0].id, stash);
+        assert_eq!(summaries(&snap)[..3], ["On tmp: wip", "e1", "w1"]);
+        // The stash hangs off e1, which forks from c4 (across wip's line)
+        assert_eq!(
+            drawn(&snap)[..5],
+            ["    ●", "    ●", "  ● │", "╭─┼─╯", "● │"]
+        );
+        // Without the stashes, nothing brings e1
+        let snap = load(&repo, &opts()).unwrap();
+        assert!(!snap.index.contains_key(&e1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
