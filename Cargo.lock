@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "git-graph"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "ansi-to-tui",
  "anyhow",
