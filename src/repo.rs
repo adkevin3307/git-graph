@@ -277,7 +277,7 @@ pub fn load(repo: &Repository, opts: &LoadOptions) -> Result<Snapshot> {
                 kind: RefKind::Tag,
             };
             refs.entry(commit.id()).or_default().push(label.clone());
-            // Tags are in the picker too (b: branch, tag & stash picker)
+            // Tags are in the picker too (b: branch, tag & stash picker; t: tags alone)
             branches.push(BranchEntry {
                 label,
                 target: commit.id(),
