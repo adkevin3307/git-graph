@@ -11,10 +11,10 @@ use ratatui::widgets::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, FileRow, FileView, Focus, Mode, branch_matches};
+use crate::app::{App, FileRow, FileView, Focus, Mode, branch_matches, tag_text};
 use crate::graph::Cell;
 use crate::matcher::Matcher;
-use crate::repo::{DiffKind, Mark, RefKind, UNCHANGED};
+use crate::repo::{DiffKind, Mark, RefKind, RefLabel, UNCHANGED};
 use crate::selection::{self, Pane, PaneLayout};
 
 // Fixed RGB colors (not terminal theme colors, which vary and can be dark,
@@ -360,7 +360,7 @@ fn ref_style(name: &str, kind: RefKind, lane_color: usize) -> (String, Style) {
                 .fg(color(lane_color))
                 .add_modifier(Modifier::ITALIC),
         ),
-        RefKind::Tag => (format!("<tag: {name}>"), Style::new().fg(TAG)),
+        RefKind::Tag => (format!("<{}>", tag_text(name)), Style::new().fg(TAG)),
         RefKind::Stash => (format!("[{name}]"), Style::new().fg(color(lane_color))),
     }
 }
@@ -875,6 +875,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("p/c", "first parent / child"),
         ("m", "merged parent (repeat to cycle)"),
         ("b", "branch, tag & stash picker (regex, smart case)"),
+        ("", "tag: lists only the tags"),
         ("a", "file list: all the files at the commit / changed ones"),
         ("y", "copy the commit hash"),
         ("Diff", ""),
@@ -1042,7 +1043,7 @@ fn draw_branches(f: &mut Frame, app: &App, selected: usize) {
                 b.label.kind,
                 app.snap.label_color(&b.label).unwrap_or(lane_color),
             );
-            let mut spans = label_spans(&t, &b.label.name, s, search.as_ref());
+            let mut spans = label_spans(&t, &b.label, s, search.as_ref());
             spans.push(Span::styled(
                 format!("  {}", &b.target.to_string()[..8]),
                 Style::new().fg(DIM),
@@ -1250,21 +1251,26 @@ fn draw_input(
     Some(area)
 }
 
-/// A ref label from `ref_style` as spans, with the matches of `search` in its `name`
-/// highlighted. The name ends the label, just before its closing `]` or `>`.
+/// Ref `r`'s label from `ref_style` as spans, with the matches of the picker's filter
+/// `search` highlighted where it matched: in the name, or in a tag's `tag: v1.0` (`tag:`).
+/// Either ends the label, just before its closing `]` or `>`.
 fn label_spans(
     label: &str,
-    name: &str,
+    r: &RefLabel,
     style: Style,
     search: Option<&Matcher>,
 ) -> Vec<Span<'static>> {
+    let text = match search {
+        Some(m) if r.kind == RefKind::Tag && !m.is_match(&r.name) => tag_text(&r.name),
+        _ => r.name.clone(),
+    };
     let end = label.len().saturating_sub(1);
-    let start = end.saturating_sub(name.len());
-    if label.get(start..end) != Some(name) {
+    let start = end.saturating_sub(text.len());
+    if label.get(start..end) != Some(text.as_str()) {
         return vec![Span::styled(label.to_string(), style)];
     }
     let mut spans = vec![Span::styled(label[..start].to_string(), style)];
-    spans.extend(highlight(name, search, style));
+    spans.extend(highlight(&text, search, style));
     spans.push(Span::styled(label[end..].to_string(), style));
     spans
 }
@@ -1576,13 +1582,18 @@ mod tests {
     }
 
     #[test]
-    fn picker_highlights_matches_in_the_name_only() {
+    fn picker_highlights_its_filter_where_it_matched() {
         let style = Style::new().fg(Color::Blue);
-        // The text as shown: runs of highlighted and plain text
-        let spans = |label: &str, name: &str, pattern: &str| -> Vec<(String, bool)> {
+        // Ref `name` of `kind` as the picker shows it: runs of highlighted and plain text
+        let spans = |name: &str, kind: RefKind, pattern: &str| -> Vec<(String, bool)> {
+            let (label, _) = ref_style(name, kind, 0);
+            let r = RefLabel {
+                name: name.into(),
+                kind,
+            };
             let search = Matcher::new(pattern, false);
             let mut runs: Vec<(String, bool)> = Vec::new();
-            for s in label_spans(label, name, style, search.as_ref()) {
+            for s in label_spans(&label, &r, style, search.as_ref()) {
                 let lit = s.style.bg == Some(Color::Yellow);
                 match runs.last_mut() {
                     Some((text, l)) if *l == lit => text.push_str(&s.content),
@@ -1591,23 +1602,22 @@ mod tests {
             }
             runs
         };
+        let runs = |xs: &[(&str, bool)]| -> Vec<(String, bool)> {
+            xs.iter().map(|&(t, lit)| (t.to_string(), lit)).collect()
+        };
         assert_eq!(
-            spans("[HEAD → main]", "main", "a"),
-            [
-                ("[HEAD → m".to_string(), false),
-                ("a".to_string(), true),
-                ("in]".to_string(), false),
-            ]
+            spans("main", RefKind::Head, "a"),
+            runs(&[("[HEAD → m", false), ("a", true), ("in]", false)])
         );
         // Anchored to the name, not to the label around it
-        let (tag, _) = ref_style("v1.0", RefKind::Tag, 0);
         assert_eq!(
-            spans(&tag, "v1.0", "^v1"),
-            [
-                ("<tag: ".to_string(), false),
-                ("v1".to_string(), true),
-                (".0>".to_string(), false),
-            ]
+            spans("v1.0", RefKind::Tag, "^v1"),
+            runs(&[("<tag: ", false), ("v1", true), (".0>", false)])
+        );
+        // A tag found as its label reads (tag:) is lit there
+        assert_eq!(
+            spans("v1.0", RefKind::Tag, "^tag: v1"),
+            runs(&[("<", false), ("tag: v1", true), (".0>", false)])
         );
     }
 

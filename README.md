@@ -76,7 +76,7 @@ graph that you can browse, search and diff from the keyboard.
   files and diff, the untracked files saved by `git stash -u` included (hide
   them with `--no-stash`).
 - **Branch, tag & stash picker** that filters with a regex (smart case), like
-  the search.
+  the search; `tag:` lists only the tags, as their labels read.
 - **Walk the history**: first parent, merged parent (repeat `m` to cycle the
   parents of an octopus merge), child, HEAD.
 - **Read-only**: git-graph never changes the repository; `r` reads it again
@@ -224,7 +224,7 @@ scroll the commit details and the diff.
 | `H` | Jump to HEAD |
 | `p`/`c` | First parent / child |
 | `m` | Merged parent (repeat to cycle through every parent of an octopus merge) |
-| `b` | Branch, tag & stash picker (regex, smart case; `enter` to jump) |
+| `b` | Branch, tag & stash picker (regex, smart case; `tag:` lists only the tags; `enter` to jump) |
 | `a` | All the files at the commit in the file list, or only the changed ones again |
 | `y` | Copy the commit hash (OSC 52) |
 

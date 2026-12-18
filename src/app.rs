@@ -13,7 +13,8 @@ use crate::highlight::{self, SourceLine};
 use crate::input::{LineEditor, push_history};
 use crate::matcher::Matcher;
 use crate::repo::{
-    self, CommitDetail, DiffLine, FileAt, FileContent, LoadOptions, Mark, RefKind, Snapshot,
+    self, CommitDetail, DiffLine, FileAt, FileContent, LoadOptions, Mark, RefKind, RefLabel,
+    Snapshot,
 };
 use crate::selection::{Pane, PaneLayout, Selection};
 
@@ -2093,8 +2094,19 @@ pub fn file_row_text(fc: &repo::FileChange) -> String {
     )
 }
 
-/// Commits whose message, author, email, hash or ref names match the search,
-/// in graph order. A tag also matches as its label reads, `tag: v1.0`.
+/// What a tag's label reads, between its brackets: `tag: v1.0`.
+pub fn tag_text(name: &str) -> String {
+    format!("tag: {name}")
+}
+
+/// Whether `search` matches ref `l`: by its name, or a tag also as its label reads,
+/// `tag: v1.0`. The search in the commits and the picker's filter both go by it.
+pub fn ref_matches(search: &Matcher, l: &RefLabel) -> bool {
+    search.is_match(&l.name) || (l.kind == RefKind::Tag && search.is_match(&tag_text(&l.name)))
+}
+
+/// Commits whose message, author, email, hash or refs match the search, in graph
+/// order.
 pub fn find_matches(snap: &Snapshot, search: &Matcher) -> Vec<usize> {
     snap.commits
         .iter()
@@ -2105,26 +2117,24 @@ pub fn find_matches(snap: &Snapshot, search: &Matcher) -> Vec<usize> {
                 || search.is_match(&c.author)
                 || search.is_match(&c.email)
                 || search.is_match(&c.id.to_string())
-                || snap.refs.get(&c.id).is_some_and(|ls| {
-                    ls.iter().any(|l| {
-                        search.is_match(&l.name)
-                            || (l.kind == RefKind::Tag
-                                && search.is_match(&format!("tag: {}", l.name)))
-                    })
-                })
+                || snap
+                    .refs
+                    .get(&c.id)
+                    .is_some_and(|ls| ls.iter().any(|l| ref_matches(search, l)))
         })
         .map(|(i, _)| i)
         .collect()
 }
 
-/// The picker's refs whose name matches `filter`, a pattern like the search's (regex,
-/// smart case, an invalid one matched literally); all of them when it is empty.
+/// The picker's refs that match `filter`, a pattern like the search's (regex, smart
+/// case, an invalid one matched literally), by name or as a tag's label reads (`tag:`
+/// lists the tags); all of them when it is empty.
 pub fn branch_matches(snap: &Snapshot, filter: &str) -> Vec<usize> {
     let matcher = Matcher::new(filter, false);
     snap.branches
         .iter()
         .enumerate()
-        .filter(|(_, b)| matcher.as_ref().is_none_or(|m| m.is_match(&b.label.name)))
+        .filter(|(_, b)| matcher.as_ref().is_none_or(|m| ref_matches(m, &b.label)))
         .map(|(i, _)| i)
         .collect()
 }
@@ -2140,8 +2150,8 @@ fn inside(r: Rect, x: u16, y: u16, border: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repo::BranchEntry;
     use crate::repo::testing::{commit, flow_repo, scratch_dir, with_branches};
-    use crate::repo::{BranchEntry, RefLabel};
 
     fn app(name: &str) -> (std::path::PathBuf, App) {
         let (dir, repo) = flow_repo(name);
@@ -2272,20 +2282,21 @@ mod tests {
 
     #[test]
     fn picker_filters_with_a_regex() {
-        let entry = |name: &str| BranchEntry {
+        let entry = |(name, kind): (&str, RefKind)| BranchEntry {
             label: RefLabel {
                 name: name.into(),
-                kind: RefKind::Local,
+                kind,
             },
             target: Oid::ZERO_SHA1,
         };
         let snap = with_branches(
             [
-                "main",
-                "origin/main",
-                "release/1.0",
-                "v1.2.3",
-                "feature/c++",
+                ("main", RefKind::Local),
+                ("origin/main", RefKind::Remote),
+                ("release/1.0", RefKind::Local),
+                ("feature/c++", RefKind::Local),
+                ("v1.2.3", RefKind::Tag),
+                ("v2.0", RefKind::Tag),
             ]
             .map(entry)
             .to_vec(),
@@ -2296,10 +2307,14 @@ mod tests {
                 .map(|i| snap.branches[i].label.name.as_str())
                 .collect()
         };
-        assert_eq!(names("").len(), 5);
+        assert_eq!(names("").len(), 6);
         assert_eq!(names("^origin/"), ["origin/main"]);
         assert_eq!(names("main$"), ["main", "origin/main"]);
-        assert_eq!(names(r"^v\d"), ["v1.2.3"]);
+        assert_eq!(names(r"^v\d"), ["v1.2.3", "v2.0"]);
+        // Tags also as their labels read: tag: lists them alone (with its space, as shown)
+        assert_eq!(names("tag:"), ["v1.2.3", "v2.0"]);
+        assert_eq!(names("^tag: v1"), ["v1.2.3"]);
+        assert_eq!(names("tag:v1"), Vec::<&str>::new());
         // Smart case, and an invalid regex is matched literally
         assert_eq!(names("MAIN"), Vec::<&str>::new());
         assert_eq!(names("c++"), ["feature/c++"]);
@@ -2337,6 +2352,36 @@ mod tests {
         let (dir, mut app) = tagged_app("app-no-t");
         press(&mut app, KeyCode::Char('t'));
         assert!(matches!(app.mode, Mode::Normal) && app.status.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b_lists_the_tags_alone_for_tag() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = tagged_app("app-picker-tags");
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        // By name, v1 lists the branch v1-fix first, then the tag v1.0
+        press(&mut app, KeyCode::Char('b'));
+        type_text(&mut app, "v1");
+        let screen = draw(&mut app, &mut term).join("\n");
+        assert!(screen.contains(" 2/5│"), "{screen}");
+        assert!(screen.contains("▶ [v1-fix]"), "{screen}");
+        // tag: lists the two tags alone, as their labels read
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('b'));
+        type_text(&mut app, "tag:");
+        let screen = draw(&mut app, &mut term).join("\n");
+        assert!(screen.contains(" 2/5│"), "{screen}");
+        assert!(screen.contains("▶ <tag: v1.0>"), "{screen}");
+        assert!(screen.contains("  <tag: v2.0>"), "{screen}");
+        // and tag: v1 the one, which enter jumps to
+        type_text(&mut app, " v1");
+        let screen = draw(&mut app, &mut term).join("\n");
+        assert!(screen.contains(" 1/5│"), "{screen}");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(selected(&app), "c2");
+        assert_eq!(app.status, "Jumped to v1.0");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
