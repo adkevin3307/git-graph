@@ -263,6 +263,8 @@ pub struct App {
     pub redraw: bool,
     /// How far the help can scroll (set when it is drawn).
     pub help_max: u16,
+    /// Rows the branch picker's list shows, a page for PgUp/PgDn (set when it is drawn).
+    pub picker_page: usize,
     /// Where each pane's text was drawn last frame (for mouse selection).
     pub panes: Vec<PaneLayout>,
     /// Text being selected with the mouse.
@@ -324,6 +326,7 @@ impl App {
             commit_max: 0,
             commit_area: Rect::default(),
             help_max: 0,
+            picker_page: 0,
             redraw: false,
             panes: Vec::new(),
             selection: None,
@@ -1392,7 +1395,7 @@ impl App {
     }
 
     /// Keys in the branch picker: the filter is edited like the search box,
-    /// ↑/↓ select, enter jumps, and esc (or ctrl-c) cancels.
+    /// ↑/↓ select, PgUp/PgDn a page up or down, enter jumps, and esc (or ctrl-c) cancels.
     fn key_branches(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Mode::Branches { mut selected } = self.mode else {
@@ -1408,6 +1411,10 @@ impl App {
             }
             KeyCode::Down => selected = (selected + 1).min(visible.len().saturating_sub(1)),
             KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::PageDown => {
+                selected = (selected + self.picker_page.max(1)).min(visible.len().saturating_sub(1))
+            }
+            KeyCode::PageUp => selected = selected.saturating_sub(self.picker_page.max(1)),
             KeyCode::Enter => {
                 let target = visible.get(selected).map(|&i| {
                     let b = &self.snap.branches[i];
@@ -2352,6 +2359,41 @@ mod tests {
         let (dir, mut app) = tagged_app("app-no-t");
         press(&mut app, KeyCode::Char('t'));
         assert!(matches!(app.mode, Mode::Normal) && app.status.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_keys_move_a_page_through_the_branch_picker() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = tagged_app("app-picker-page");
+        // On a short screen the list shows three of the five refs: a page
+        let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        press(&mut app, KeyCode::Char('b'));
+        draw(&mut app, &mut term);
+        assert_eq!(app.picker_page, 3);
+        let picked = |app: &App| match app.mode {
+            Mode::Branches { selected } => selected,
+            _ => usize::MAX,
+        };
+        // Stopping at either end
+        let moves = [
+            (KeyCode::PageDown, 3),
+            (KeyCode::PageDown, 4),
+            (KeyCode::PageUp, 1),
+            (KeyCode::PageUp, 0),
+            (KeyCode::PageDown, 3),
+        ];
+        for (key, want) in moves {
+            press(&mut app, key);
+            draw(&mut app, &mut term);
+            assert_eq!(picked(&app), want);
+        }
+        // The fourth, main, v1-fix and wip coming before it, is shown selected
+        let screen = draw(&mut app, &mut term).join("\n");
+        assert!(screen.contains("▶ <tag: v1.0>"), "{screen}");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(selected(&app), "c2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

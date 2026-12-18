@@ -247,6 +247,7 @@ scroll the commit details and the diff.
 | `←`/`→`, `home`/`end`, `ctrl-a`/`ctrl-e` | Move the cursor |
 | `ctrl-u` / `ctrl-w` | Delete to start / previous word |
 | `↑`/`↓` | History (branch picker: select) |
+| `PgUp`/`PgDn` | Branch picker: a page up / down |
 | `enter` | Submit |
 | `esc`, `ctrl-c` | Cancel (`backspace` on an empty box too) |
 

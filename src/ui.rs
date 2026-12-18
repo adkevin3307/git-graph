@@ -95,7 +95,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_help(f, app, scroll);
     }
     match &app.mode {
-        Mode::Branches { selected } => draw_branches(f, app, *selected),
+        Mode::Branches { selected } => app.picker_page = draw_branches(f, app, *selected),
         Mode::Search => draw_search(f, app),
         Mode::Filter => draw_filter(f, app),
         Mode::Goto => draw_goto(f, app),
@@ -893,6 +893,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("←/→ home/end ctrl-a/e", "move the cursor"),
         ("ctrl-u / ctrl-w", "delete to start / previous word"),
         ("↑/↓", "history (branch picker: select)"),
+        ("PgUp/PgDn", "branch picker: a page up / down"),
         ("enter", "submit"),
         ("esc, ctrl-c", "cancel"),
         ("Mouse", ""),
@@ -997,7 +998,8 @@ fn draw_scroll(
 }
 
 /// Branch, tag & stash picker: the shared input box with the list below it.
-fn draw_branches(f: &mut Frame, app: &App, selected: usize) {
+/// Returns how many rows its list shows.
+fn draw_branches(f: &mut Frame, app: &App, selected: usize) -> usize {
     let filter = app.editor.text();
     let idx = branch_matches(&app.snap, filter);
     let info = Span::styled(
@@ -1013,13 +1015,13 @@ fn draw_branches(f: &mut Frame, app: &App, selected: usize) {
         Some(info),
         &[("↑/↓", "select"), ("enter", "jump"), ("esc", "cancel")],
     );
-    let Some(input) = input else { return };
+    let Some(input) = input else { return 0 };
     let full = f.area();
     let height = (idx.len() as u16 + 2)
         .clamp(3, 16)
         .min(full.bottom().saturating_sub(input.bottom()));
     if height < 3 {
-        return;
+        return 0;
     }
     let area = Rect {
         y: input.bottom(),
@@ -1064,6 +1066,7 @@ fn draw_branches(f: &mut Frame, app: &App, selected: usize) {
         ListState::default().with_selected(if idx.is_empty() { None } else { Some(selected) });
     clear_popup(f, area);
     f.render_stateful_widget(list, area, &mut state);
+    height as usize - 2
 }
 
 /// The search box, the same as in track and monitor.
