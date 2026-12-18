@@ -198,7 +198,7 @@ scroll the commit details and the diff.
 |---|---|
 | `j`/`k`, `↓`/`↑` | Down / up |
 | `ctrl-d`/`ctrl-u` | Half page down / up |
-| `PgDn`/`PgUp`, `ctrl-f`/`ctrl-b` | Page down / up |
+| `PgDn`/`PgUp` | Page down / up |
 | `g`/`G` | Top / bottom |
 | `h`/`l`, `←`/`→` | Left / right 4 columns (diff) |
 | `H`/`L` | Left / right half a page (diff) |
@@ -247,7 +247,7 @@ scroll the commit details and the diff.
 | `←`/`→`, `home`/`end`, `ctrl-a`/`ctrl-e` | Move the cursor (in the branch picker `←`/`→` scroll its list sideways instead) |
 | `ctrl-u` / `ctrl-w` | Delete to start / previous word |
 | `↑`/`↓` | History (branch picker: select) |
-| `PgUp`/`PgDn`, `ctrl-b`/`ctrl-f` | Branch picker: a page up / down |
+| `PgUp`/`PgDn` | Branch picker: a page up / down |
 | `enter` | Submit |
 | `esc`, `ctrl-c` | Cancel (`backspace` on an empty box too) |
 

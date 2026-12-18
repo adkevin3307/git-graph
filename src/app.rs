@@ -909,8 +909,8 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let half = (self.page / 2).max(1) as isize;
         self.status.clear();
-        // Of ctrl or alt with a character, only ctrl-c (quit) and ctrl-d/u/f/b (paging)
-        let own = ctrl && matches!(key.code, KeyCode::Char('c' | 'd' | 'u' | 'f' | 'b'));
+        // Of ctrl or alt with a character, only ctrl-c (quit) and ctrl-d/u (half a page)
+        let own = ctrl && matches!(key.code, KeyCode::Char('c' | 'd' | 'u'));
         if chord(&key) && !own {
             return;
         }
@@ -926,12 +926,8 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
             KeyCode::Char('d') if ctrl => self.move_by(half),
             KeyCode::Char('u') if ctrl => self.move_by(-half),
-            KeyCode::PageDown | KeyCode::Char('f') if key.code == KeyCode::PageDown || ctrl => {
-                self.move_by(self.page as isize)
-            }
-            KeyCode::PageUp | KeyCode::Char('b') if key.code == KeyCode::PageUp || ctrl => {
-                self.move_by(-(self.page as isize))
-            }
+            KeyCode::PageDown => self.move_by(self.page as isize),
+            KeyCode::PageUp => self.move_by(-(self.page as isize)),
             KeyCode::Char('g') => self.move_by(isize::MIN / 2),
             KeyCode::Char('G') => self.move_by(isize::MAX / 2),
             KeyCode::Right => self.focus_right(),
@@ -1033,8 +1029,7 @@ impl App {
             KeyCode::Char('y') => self.yank(),
             KeyCode::Char('r') => return self.refresh(),
             KeyCode::Char('a') => return self.toggle_all_files(),
-            // Not ctrl-f, which pages down
-            KeyCode::Char('f') if !ctrl => return self.toggle_file(),
+            KeyCode::Char('f') => return self.toggle_file(),
             // The whole file's own keys
             KeyCode::Char('#' | ':' | 'd') if !ctrl && !self.whole_file() => {
                 self.status = "#, : and d work in the whole file (f)".into();
@@ -1059,8 +1054,6 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => scroll(-1),
             KeyCode::Char('d') if ctrl => scroll(half),
             KeyCode::Char('u') if ctrl => scroll(-half),
-            KeyCode::Char('f') if ctrl => scroll(page),
-            KeyCode::Char('b') if ctrl => scroll(-page),
             KeyCode::PageDown => scroll(page),
             KeyCode::PageUp => scroll(-page),
             KeyCode::Char('g') => d.scroll = 0,
@@ -1433,7 +1426,7 @@ impl App {
     }
 
     /// Keys in the branch picker: the filter is edited like the search box, ↑/↓ select,
-    /// PgUp/PgDn (ctrl-b/f) a page up or down, ←/→ scroll the list sideways rather than
+    /// PgUp/PgDn a page up or down, ←/→ scroll the list sideways rather than
     /// move the cursor, enter jumps, and esc (or ctrl-c) cancels.
     fn key_branches(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1450,12 +1443,10 @@ impl App {
             }
             KeyCode::Down => selected = (selected + 1).min(visible.len().saturating_sub(1)),
             KeyCode::Up => selected = selected.saturating_sub(1),
-            KeyCode::PageDown | KeyCode::Char('f') if key.code == KeyCode::PageDown || ctrl => {
+            KeyCode::PageDown => {
                 selected = (selected + self.picker_page.max(1)).min(visible.len().saturating_sub(1))
             }
-            KeyCode::PageUp | KeyCode::Char('b') if key.code == KeyCode::PageUp || ctrl => {
-                selected = selected.saturating_sub(self.picker_page.max(1))
-            }
+            KeyCode::PageUp => selected = selected.saturating_sub(self.picker_page.max(1)),
             KeyCode::Left => self.picker_hscroll_by(-(HSTEP as isize)),
             KeyCode::Right => self.picker_hscroll_by(HSTEP as isize),
             KeyCode::Enter => {
@@ -2472,8 +2463,8 @@ mod tests {
         // The fourth, main, v1-fix and wip coming before it, is shown selected
         let screen = draw(&mut app, &mut term).join("\n");
         assert!(screen.contains("▶ <tag: v1.0>"), "{screen}");
-        // ctrl-b and ctrl-f page too, and the wheel moves three refs (as the input box
-        // has no use for them)
+        // ctrl-b and ctrl-f neither page nor type, and the wheel moves three refs (as the
+        // input box has no use for it)
         let ctrl = |app: &mut App, c: char| {
             app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
         };
@@ -2486,9 +2477,9 @@ mod tests {
             })
         };
         ctrl(&mut app, 'b');
-        assert_eq!(picked(&app), 0);
         ctrl(&mut app, 'f');
         assert_eq!(picked(&app), 3);
+        assert!(app.editor.text().is_empty());
         wheel(&mut app, MouseEventKind::ScrollUp);
         assert_eq!(picked(&app), 0);
         wheel(&mut app, MouseEventKind::ScrollDown);
@@ -2496,7 +2487,7 @@ mod tests {
         assert_eq!(picked(&app), 4);
         assert!(app.editor.text().is_empty());
         // a page up from wip: v1-fix, made on f2
-        ctrl(&mut app, 'b');
+        press(&mut app, KeyCode::PageUp);
         press(&mut app, KeyCode::Enter);
         assert_eq!(selected(&app), "f2");
         let _ = std::fs::remove_dir_all(&dir);
@@ -3023,21 +3014,32 @@ mod tests {
         let key = |app: &mut App, c: char, m: KeyModifiers| {
             app.on_key(KeyEvent::new(KeyCode::Char(c), m))
         };
-        // The commits: not the plain key's action (ctrl-q doesn't quit, alt-b opens no
-        // picker, ...)
-        for (c, m) in [('q', ctrl), ('q', alt), ('b', alt), ('/', ctrl), ('j', alt)] {
+        // The commits: not the plain key's action (ctrl-q doesn't quit, alt-b and ctrl-b
+        // open no picker, ...), and ctrl-f and ctrl-b don't page (PgDn and PgUp do)
+        let not_own = [
+            ('q', ctrl),
+            ('q', alt),
+            ('b', alt),
+            ('b', ctrl),
+            ('f', ctrl),
+            ('/', ctrl),
+            ('j', alt),
+        ];
+        for (c, m) in not_own {
             key(&mut app, c, m);
         }
         assert!(!app.quit && matches!(app.mode, Mode::Normal));
         assert_eq!(selected(&app), "c2");
-        // The diff: ctrl-f pages down rather than showing the whole file, ctrl-z is no zen
+        // The diff: ctrl-f neither shows the whole file nor pages, ctrl-z is no zen
         app.focus = Focus::Files;
         app.file_selected = 1;
         press(&mut app, KeyCode::Enter);
         draw(&mut app, &mut term);
         key(&mut app, 'f', ctrl);
-        assert!(!app.whole_file() && app.diff.as_ref().unwrap().scroll > 0);
-        key(&mut app, 'b', ctrl);
+        assert!(!app.whole_file() && app.diff.as_ref().unwrap().scroll == 0);
+        key(&mut app, 'd', ctrl);
+        assert!(app.diff.as_ref().unwrap().scroll > 0);
+        key(&mut app, 'u', ctrl);
         assert_eq!(app.diff.as_ref().unwrap().scroll, 0);
         key(&mut app, 'z', ctrl);
         key(&mut app, 'q', alt);
