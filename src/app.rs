@@ -38,11 +38,9 @@ pub enum Mode {
     Filter,
     /// The go-to-line box (`:` in the whole-file view); what is typed is in `App::editor`.
     Goto,
-    /// The ref picker: the branches, tags and stashes (`b`), or only the tags (`t`). The
-    /// filter is typed into `App::editor`.
+    /// Branch picker; the filter is typed into `App::editor`.
     Branches {
         selected: usize,
-        tags: bool,
     },
     /// Help overlay, scrolled down by `scroll` lines.
     Help {
@@ -949,8 +947,10 @@ impl App {
                 self.editor.clear();
                 self.mode = Mode::Filter;
             }
-            KeyCode::Char('b') => self.open_picker(false),
-            KeyCode::Char('t') => self.open_picker(true),
+            KeyCode::Char('b') => {
+                self.editor.clear();
+                self.mode = Mode::Branches { selected: 0 }
+            }
             KeyCode::Char('H') => {
                 if let Some(h) = self.snap.head
                     && self.select_id(h, "HEAD")
@@ -1390,25 +1390,14 @@ impl App {
         }
     }
 
-    /// Opens the ref picker: every branch, tag and stash, or with `tags` (`t`) only the
-    /// tags, which it says there are none of rather than open empty.
-    fn open_picker(&mut self, tags: bool) {
-        if tags && branch_matches(&self.snap, "", true).is_empty() {
-            self.status = "No tags".into();
-            return;
-        }
-        self.editor.clear();
-        self.mode = Mode::Branches { selected: 0, tags };
-    }
-
-    /// Keys in the ref picker: the filter is edited like the search box,
+    /// Keys in the branch picker: the filter is edited like the search box,
     /// ↑/↓ select, enter jumps, and esc (or ctrl-c) cancels.
     fn key_branches(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let Mode::Branches { mut selected, tags } = self.mode else {
+        let Mode::Branches { mut selected } = self.mode else {
             return;
         };
-        let visible = branch_matches(&self.snap, self.editor.text(), tags);
+        let visible = branch_matches(&self.snap, self.editor.text());
         let before = self.editor.text().to_string();
         match key.code {
             KeyCode::Esc => return self.mode = Mode::Normal,
@@ -1440,7 +1429,7 @@ impl App {
         if self.editor.text() != before {
             selected = 0;
         }
-        self.mode = Mode::Branches { selected, tags };
+        self.mode = Mode::Branches { selected };
     }
 
     /// Search while typing: highlight the matches and select the first one at or
@@ -2129,14 +2118,12 @@ pub fn find_matches(snap: &Snapshot, search: &Matcher) -> Vec<usize> {
 }
 
 /// The picker's refs whose name matches `filter`, a pattern like the search's (regex,
-/// smart case, an invalid one matched literally); all of them when it is empty. With
-/// `tags` (`t`), only the tags.
-pub fn branch_matches(snap: &Snapshot, filter: &str, tags: bool) -> Vec<usize> {
+/// smart case, an invalid one matched literally); all of them when it is empty.
+pub fn branch_matches(snap: &Snapshot, filter: &str) -> Vec<usize> {
     let matcher = Matcher::new(filter, false);
     snap.branches
         .iter()
         .enumerate()
-        .filter(|(_, b)| !tags || b.label.kind == RefKind::Tag)
         .filter(|(_, b)| matcher.as_ref().is_none_or(|m| m.is_match(&b.label.name)))
         .map(|(i, _)| i)
         .collect()
@@ -2304,7 +2291,7 @@ mod tests {
             .to_vec(),
         );
         let names = |filter: &str| -> Vec<&str> {
-            branch_matches(&snap, filter, false)
+            branch_matches(&snap, filter)
                 .into_iter()
                 .map(|i| snap.branches[i].label.name.as_str())
                 .collect()
@@ -2345,45 +2332,11 @@ mod tests {
     }
 
     #[test]
-    fn t_picks_among_the_tags_alone() {
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-        // Without tags t says so, rather than open an empty picker
-        let (plain_dir, mut plain) = app("app-no-tags");
-        press(&mut plain, KeyCode::Char('t'));
-        assert!(matches!(plain.mode, Mode::Normal));
-        assert_eq!(plain.status, "No tags");
-        let _ = std::fs::remove_dir_all(&plain_dir);
-
-        let (dir, mut app) = tagged_app("app-tag-picker");
-        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
-        // b lists every ref: v1 matches the branch v1-fix first, then the tag
-        press(&mut app, KeyCode::Char('b'));
-        type_text(&mut app, "v1");
-        let screen = draw(&mut app, &mut term).join("\n");
-        assert!(
-            screen.contains(" Branches ") && screen.contains(" 2/5│"),
-            "{screen}"
-        );
-        assert!(screen.contains("▶ [v1-fix]"), "{screen}");
-        press(&mut app, KeyCode::Enter);
-        assert_eq!(selected(&app), "f2");
-        // t lists the tags alone, the box counting them; enter jumps to the one selected
+    fn t_opens_nothing() {
+        // t, which picked among the tags alone, is gone: b lists them with the branches
+        let (dir, mut app) = tagged_app("app-no-t");
         press(&mut app, KeyCode::Char('t'));
-        let screen = draw(&mut app, &mut term).join("\n");
-        assert!(
-            screen.contains(" Tags ") && screen.contains(" 2/2│"),
-            "{screen}"
-        );
-        type_text(&mut app, "v1");
-        let screen = draw(&mut app, &mut term).join("\n");
-        // One row, the tag's, selected (v1-fix would come first among every ref)
-        assert!(screen.contains(" 1/2│"), "{screen}");
-        assert!(screen.contains("▶ <tag: v1.0>"), "{screen}");
-        press(&mut app, KeyCode::Enter);
-        assert!(matches!(app.mode, Mode::Normal));
-        assert_eq!(selected(&app), "c2");
-        assert_eq!(app.status, "Jumped to v1.0");
+        assert!(matches!(app.mode, Mode::Normal) && app.status.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3001,59 +2954,6 @@ mod tests {
     }
 
     #[test]
-    fn t_tags_follows_b_branches_in_the_footers_and_goes_first() {
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-        let (dir, mut app) = app("app-tags-footer");
-        app.bat = None;
-        // In half a 252-column window. All the files listed make a longer label (a changed),
-        // and t tags goes first, keeping b branches
-        let cases = [
-            (
-                Focus::Graph,
-                false,
-                124,
-                "  a all  b branches  t tags  ? help",
-            ),
-            (
-                Focus::Graph,
-                false,
-                127,
-                "  a all  b branches  t tags  ? help",
-            ),
-            (Focus::Graph, true, 124, "  a changed  b branches  ? help"),
-            (
-                Focus::Graph,
-                true,
-                127,
-                "  a changed  b branches  t tags  ? help",
-            ),
-            (
-                Focus::Files,
-                false,
-                124,
-                "  & filter  b branches  t tags  ? help",
-            ),
-            (
-                Focus::Files,
-                false,
-                127,
-                "  & filter  b branches  t tags  ? help",
-            ),
-            (Focus::Files, true, 124, "  & filter  b branches  ? help"),
-            (Focus::Files, true, 127, "  & filter  b branches  ? help"),
-        ];
-        for (focus, all, width, end) in cases {
-            let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
-            app.focus = focus;
-            app.all_files = all;
-            let footer = draw(&mut app, &mut term).pop().unwrap();
-            assert!(footer.trim_end().ends_with(end), "{width}: {footer}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn footers_leave_esc_and_q_out_and_list_more_in_half_a_wide_window() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
@@ -3066,13 +2966,13 @@ mod tests {
             app.focus = Focus::Graph;
             let commits = footer(&mut app);
             assert!(
-                commits.ends_with("  enter open  a all  b branches  t tags  ? help"),
+                commits.ends_with("  enter open  a all  b branches  ? help"),
                 "{width}: {commits}"
             );
             app.focus = Focus::Files;
             let files = footer(&mut app);
             assert!(
-                files.contains("  a all  & filter  b branches  t tags  "),
+                files.contains("  a all  & filter  b branches  "),
                 "{width}: {files}"
             );
             press(&mut app, KeyCode::Enter);

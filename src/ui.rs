@@ -95,7 +95,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_help(f, app, scroll);
     }
     match &app.mode {
-        Mode::Branches { selected, tags } => draw_branches(f, app, *selected, *tags),
+        Mode::Branches { selected } => draw_branches(f, app, *selected),
         Mode::Search => draw_search(f, app),
         Mode::Filter => draw_filter(f, app),
         Mode::Goto => draw_goto(f, app),
@@ -796,8 +796,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("?", "help"),
             ]
         } else if app.focus == Focus::Files {
-            // In half a 252-column window (124 to 127 columns) ←/→ panes goes, and with
-            // all the files listed (a changed) t tags too
+            // In half a 252-column window (124 to 127 columns) ←/→ panes goes
             &[
                 ("j/k", "down/up"),
                 ("g/G", "top/bottom"),
@@ -808,12 +807,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("a", all),
                 ("&", "filter"),
                 ("b", "branches"),
-                ("t", "tags"),
                 ("←/→", "panes"),
                 ("?", "help"),
             ]
         } else {
-            // At 124 columns with all the files listed (a changed), t tags goes
             &[
                 ("j/k", "down/up"),
                 ("g/G", "top/bottom"),
@@ -824,7 +821,6 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("enter", "open"),
                 ("a", all),
                 ("b", "branches"),
-                ("t", "tags"),
                 ("?", "help"),
             ]
         };
@@ -879,7 +875,6 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("p/c", "first parent / child"),
         ("m", "merged parent (repeat to cycle)"),
         ("b", "branch, tag & stash picker (regex, smart case)"),
-        ("t", "tag picker: only the tags (regex, smart case)"),
         ("a", "file list: all the files at the commit / changed ones"),
         ("y", "copy the commit hash"),
         ("Diff", ""),
@@ -896,7 +891,7 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
         ("Input box", ""),
         ("←/→ home/end ctrl-a/e", "move the cursor"),
         ("ctrl-u / ctrl-w", "delete to start / previous word"),
-        ("↑/↓", "history (pickers: select)"),
+        ("↑/↓", "history (branch picker: select)"),
         ("enter", "submit"),
         ("esc, ctrl-c", "cancel"),
         ("Mouse", ""),
@@ -1000,22 +995,18 @@ fn draw_scroll(
     );
 }
 
-/// The ref picker: the shared input box with the list below it, of the branches, tags
-/// and stashes (`b`), or only the tags (`t`).
-fn draw_branches(f: &mut Frame, app: &App, selected: usize, tags: bool) {
+/// Branch, tag & stash picker: the shared input box with the list below it.
+fn draw_branches(f: &mut Frame, app: &App, selected: usize) {
     let filter = app.editor.text();
-    let idx = branch_matches(&app.snap, filter, tags);
-    let total = branch_matches(&app.snap, "", tags).len();
-    let info = Span::styled(format!("{}/{total}", idx.len()), Style::new().fg(DIM));
-    let (title, icon) = if tags {
-        ("Tags", "\u{f02b}")
-    } else {
-        ("Branches", "\u{e725}")
-    };
+    let idx = branch_matches(&app.snap, filter);
+    let info = Span::styled(
+        format!("{}/{}", idx.len(), app.snap.branches.len()),
+        Style::new().fg(DIM),
+    );
     let input = draw_input(
         f,
-        title,
-        icon,
+        "Branches",
+        "\u{e725}",
         filter,
         app.editor.cursor(),
         Some(info),

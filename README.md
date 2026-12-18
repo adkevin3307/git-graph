@@ -75,8 +75,8 @@ graph that you can browse, search and diff from the keyboard.
   made on, even one that no branch has any more. They come with their changed
   files and diff, the untracked files saved by `git stash -u` included (hide
   them with `--no-stash`).
-- **Branch, tag & stash picker** (`b`) that filters with a regex (smart
-  case), like the search, and a tag picker (`t`) that lists only the tags.
+- **Branch, tag & stash picker** that filters with a regex (smart case), like
+  the search.
 - **Walk the history**: first parent, merged parent (repeat `m` to cycle the
   parents of an octopus merge), child, HEAD.
 - **Read-only**: git-graph never changes the repository; `r` reads it again
@@ -225,7 +225,6 @@ scroll the commit details and the diff.
 | `p`/`c` | First parent / child |
 | `m` | Merged parent (repeat to cycle through every parent of an octopus merge) |
 | `b` | Branch, tag & stash picker (regex, smart case; `enter` to jump) |
-| `t` | Tag picker: only the tags (regex, smart case; `enter` to jump) |
 | `a` | All the files at the commit in the file list, or only the changed ones again |
 | `y` | Copy the commit hash (OSC 52) |
 
@@ -241,13 +240,13 @@ scroll the commit details and the diff.
 | `z` | Zen: maximize / restore |
 | `esc` | Hide its search highlights, then leave zen, then close it, back to the files |
 
-**Input box** (the `/`, `&` and `:` boxes and the pickers)
+**Input box** (the `/`, `&` and `:` boxes and the branch picker)
 
 | Key | Action |
 |---|---|
 | `←`/`→`, `home`/`end`, `ctrl-a`/`ctrl-e` | Move the cursor |
 | `ctrl-u` / `ctrl-w` | Delete to start / previous word |
-| `↑`/`↓` | History (pickers: select) |
+| `↑`/`↓` | History (branch picker: select) |
 | `enter` | Submit |
 | `esc`, `ctrl-c` | Cancel (`backspace` on an empty box too) |
 
@@ -446,7 +445,7 @@ Commits title shows the filters and what they leave, e.g.
   `git log -- <path>`. A branch whose tip is hidden starts at its nearest
   commit shown. The commit details still list the commit's own parents,
   dimmed when they are hidden.
-- **Jumping to a hidden commit** (`H`, or a ref from a picker) selects the
+- **Jumping to a hidden commit** (`H`, or a ref from the picker) selects the
   nearest commit shown below it instead, and says so. The search, `n`/`N` and
   `p`/`m`/`c` work on the commits shown.
 
