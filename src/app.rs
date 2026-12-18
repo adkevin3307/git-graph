@@ -2362,6 +2362,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `flow_repo` with `n` more tags, `r01`, `r02`, ... on c2, named `prefix` and the
+    /// number: more refs than the picker shows at once.
+    fn many_refs_app(name: &str, n: usize, prefix: &str) -> (std::path::PathBuf, App) {
+        let (dir, repo) = flow_repo(name);
+        let c2 = repo.revparse_single("main~3").unwrap();
+        for i in 1..=n {
+            repo.tag_lightweight(&format!("{prefix}{i:02}"), &c2, false)
+                .unwrap();
+        }
+        drop(c2);
+        (dir, open_app(repo))
+    }
+
+    #[test]
+    fn the_branch_picker_is_wider_and_longer_than_the_search_box() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = many_refs_app("app-picker-size", 25, "r");
+        let mut term = Terminal::new(TestBackend::new(125, 40)).unwrap();
+        // The width of the box whose top border has `title`
+        let width = |screen: &[String], title: &str| {
+            let row = screen.iter().find(|r| r.contains(title)).unwrap();
+            let start = row.chars().position(|c| c == '╭').unwrap();
+            let end = row.chars().position(|c| c == '╮').unwrap();
+            end - start + 1
+        };
+        press(&mut app, KeyCode::Char('b'));
+        let screen = draw(&mut app, &mut term);
+        assert_eq!(width(&screen, " Branches "), 80);
+        assert_eq!(app.picker_page, 20);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('/'));
+        let screen = draw(&mut app, &mut term);
+        assert_eq!(width(&screen, " Search "), 60);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn page_keys_move_a_page_through_the_branch_picker() {
         use ratatui::Terminal;

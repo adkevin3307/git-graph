@@ -13,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, FileRow, FileView, Focus, Mode, branch_matches, tag_text};
 use crate::graph::Cell;
+use crate::input::LineEditor;
 use crate::matcher::Matcher;
 use crate::repo::{DiffKind, Mark, RefKind, RefLabel, UNCHANGED};
 use crate::selection::{self, Pane, PaneLayout};
@@ -49,6 +50,11 @@ const MAGENTA: Color = Color::Rgb(200, 115, 200);
 /// The selected row (the commit list's, the focused file list's) and the current search
 /// match's rows, as in track.
 const SELECTED_BG: Color = Color::Rgb(45, 55, 75);
+/// Widest the input boxes get (search, filter by file, go to line).
+const INPUT_WIDTH: u16 = 60;
+/// The branch picker is wider, for long ref names, and lists up to `PICKER_ROWS` refs.
+const PICKER_WIDTH: u16 = 80;
+const PICKER_ROWS: u16 = 20;
 
 fn color(i: usize) -> Color {
     PALETTE[i % PALETTE.len()]
@@ -1008,17 +1014,17 @@ fn draw_branches(f: &mut Frame, app: &App, selected: usize) -> usize {
     );
     let input = draw_input(
         f,
+        PICKER_WIDTH,
         "Branches",
         "\u{e725}",
-        filter,
-        app.editor.cursor(),
+        &app.editor,
         Some(info),
         &[("↑/↓", "select"), ("enter", "jump"), ("esc", "cancel")],
     );
     let Some(input) = input else { return 0 };
     let full = f.area();
     let height = (idx.len() as u16 + 2)
-        .clamp(3, 16)
+        .clamp(3, PICKER_ROWS + 2)
         .min(full.bottom().saturating_sub(input.bottom()));
     if height < 3 {
         return 0;
@@ -1083,10 +1089,10 @@ fn draw_search(f: &mut Frame, app: &App) {
     });
     draw_input(
         f,
+        INPUT_WIDTH,
         "Search",
         "\u{f002}",
-        app.editor.text(),
-        app.editor.cursor(),
+        &app.editor,
         info,
         &[("enter", "search"), ("↑/↓", "history"), ("esc", "cancel")],
     );
@@ -1096,10 +1102,10 @@ fn draw_search(f: &mut Frame, app: &App) {
 fn draw_goto(f: &mut Frame, app: &App) {
     draw_input(
         f,
+        INPUT_WIDTH,
         "Go to line",
         "#",
-        app.editor.text(),
-        app.editor.cursor(),
+        &app.editor,
         None,
         &[("enter", "jump"), ("esc", "cancel")],
     );
@@ -1117,10 +1123,10 @@ fn draw_filter(f: &mut Frame, app: &App) {
     });
     draw_input(
         f,
+        INPUT_WIDTH,
         "Filter by file",
         "\u{f0b0}",
-        app.editor.text(),
-        app.editor.cursor(),
+        &app.editor,
         info,
         &[
             ("enter", "add"),
@@ -1185,19 +1191,19 @@ fn search_title(app: &App) -> Option<Line<'static>> {
     )
 }
 
-/// A one-line input box: rounded border, centered title, icon, block cursor,
-/// optional info on the right and key hints in the bottom border.
+/// A one-line input box at most `max_width` wide: rounded border, centered title, icon,
+/// block cursor, optional info on the right and key hints in the bottom border.
 fn draw_input(
     f: &mut Frame,
+    max_width: u16,
     title: &str,
     icon: &str,
-    text: &str,
-    cursor: usize,
+    editor: &LineEditor,
     info: Option<Span<'static>>,
     hints: &[(&str, &str)],
 ) -> Option<Rect> {
     let full = f.area();
-    let width = full.width.saturating_sub(4).min(60);
+    let width = full.width.saturating_sub(4).min(max_width);
     if width < 10 || full.height < 3 {
         return None;
     }
@@ -1231,7 +1237,7 @@ fn draw_input(
         Layout::horizontal([Constraint::Min(1), Constraint::Length(info_width)]).areas(inner);
     // Keep the cursor in view: drop characters from the start of long input
     let room = (input.width as usize).saturating_sub(4);
-    let (mut before, after) = text.split_at(cursor);
+    let (mut before, after) = editor.text().split_at(editor.cursor());
     while Line::raw(before).width() > room {
         let mut chars = before.chars();
         chars.next();
