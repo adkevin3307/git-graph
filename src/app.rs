@@ -265,6 +265,10 @@ pub struct App {
     pub help_max: u16,
     /// Rows the branch picker's list shows, a page for PgUp/PgDn (set when it is drawn).
     pub picker_page: usize,
+    /// How far the branch picker's list is scrolled sideways (←/→), in columns.
+    pub picker_hscroll: usize,
+    /// Largest useful `picker_hscroll`, from the last draw.
+    pub picker_hmax: usize,
     /// Where each pane's text was drawn last frame (for mouse selection).
     pub panes: Vec<PaneLayout>,
     /// Text being selected with the mouse.
@@ -327,6 +331,8 @@ impl App {
             commit_area: Rect::default(),
             help_max: 0,
             picker_page: 0,
+            picker_hscroll: 0,
+            picker_hmax: 0,
             redraw: false,
             panes: Vec::new(),
             selection: None,
@@ -624,15 +630,36 @@ impl App {
             }
             return;
         }
-        if !matches!(self.mode, Mode::Normal) {
-            return;
-        }
         // ctrl + wheel scrolls faster, as in track and monitor.
         let lines = if ev.modifiers.contains(KeyModifiers::CONTROL) {
             15
         } else {
             3
         };
+        // The branch picker: the wheel moves the selection, and sideways scrolls the list
+        if let Mode::Branches { selected } = self.mode {
+            let last = branch_matches(&self.snap, self.editor.text())
+                .len()
+                .saturating_sub(1);
+            let selected = match ev.kind {
+                MouseEventKind::ScrollDown => (selected + lines as usize).min(last),
+                MouseEventKind::ScrollUp => selected.saturating_sub(lines as usize),
+                MouseEventKind::ScrollRight => {
+                    self.picker_hscroll_by(HSTEP as isize);
+                    selected
+                }
+                MouseEventKind::ScrollLeft => {
+                    self.picker_hscroll_by(-(HSTEP as isize));
+                    selected
+                }
+                _ => selected,
+            };
+            self.mode = Mode::Branches { selected };
+            return;
+        }
+        if !matches!(self.mode, Mode::Normal) {
+            return;
+        }
         let (x, y) = (ev.column, ev.row);
         match ev.kind {
             // Pressing starts a selection; the click below still does its usual thing.
@@ -797,6 +824,16 @@ impl App {
         }
     }
 
+    /// Scrolls the branch picker's list sideways, within its longest row.
+    fn picker_hscroll_by(&mut self, delta: isize) {
+        let max = self.picker_hmax;
+        self.picker_hscroll = self
+            .picker_hscroll
+            .min(max)
+            .saturating_add_signed(delta)
+            .min(max);
+    }
+
     fn close_diff(&mut self) {
         self.diff = None;
         self.diff_maximized = false;
@@ -953,6 +990,7 @@ impl App {
             }
             KeyCode::Char('b') => {
                 self.editor.clear();
+                self.picker_hscroll = 0;
                 self.mode = Mode::Branches { selected: 0 }
             }
             KeyCode::Char('H') => {
@@ -1394,8 +1432,9 @@ impl App {
         }
     }
 
-    /// Keys in the branch picker: the filter is edited like the search box,
-    /// ↑/↓ select, PgUp/PgDn a page up or down, enter jumps, and esc (or ctrl-c) cancels.
+    /// Keys in the branch picker: the filter is edited like the search box, ↑/↓ select,
+    /// PgUp/PgDn (ctrl-b/f) a page up or down, ←/→ scroll the list sideways rather than
+    /// move the cursor, enter jumps, and esc (or ctrl-c) cancels.
     fn key_branches(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Mode::Branches { mut selected } = self.mode else {
@@ -1411,10 +1450,14 @@ impl App {
             }
             KeyCode::Down => selected = (selected + 1).min(visible.len().saturating_sub(1)),
             KeyCode::Up => selected = selected.saturating_sub(1),
-            KeyCode::PageDown => {
+            KeyCode::PageDown | KeyCode::Char('f') if key.code == KeyCode::PageDown || ctrl => {
                 selected = (selected + self.picker_page.max(1)).min(visible.len().saturating_sub(1))
             }
-            KeyCode::PageUp => selected = selected.saturating_sub(self.picker_page.max(1)),
+            KeyCode::PageUp | KeyCode::Char('b') if key.code == KeyCode::PageUp || ctrl => {
+                selected = selected.saturating_sub(self.picker_page.max(1))
+            }
+            KeyCode::Left => self.picker_hscroll_by(-(HSTEP as isize)),
+            KeyCode::Right => self.picker_hscroll_by(HSTEP as isize),
             KeyCode::Enter => {
                 let target = visible.get(selected).map(|&i| {
                     let b = &self.snap.branches[i];
@@ -2429,8 +2472,82 @@ mod tests {
         // The fourth, main, v1-fix and wip coming before it, is shown selected
         let screen = draw(&mut app, &mut term).join("\n");
         assert!(screen.contains("▶ <tag: v1.0>"), "{screen}");
+        // ctrl-b and ctrl-f page too, and the wheel moves three refs (as the input box
+        // has no use for them)
+        let ctrl = |app: &mut App, c: char| {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+        };
+        let wheel = |app: &mut App, kind: MouseEventKind| {
+            app.on_mouse(MouseEvent {
+                kind,
+                column: 50,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        ctrl(&mut app, 'b');
+        assert_eq!(picked(&app), 0);
+        ctrl(&mut app, 'f');
+        assert_eq!(picked(&app), 3);
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        assert_eq!(picked(&app), 0);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        assert_eq!(picked(&app), 4);
+        assert!(app.editor.text().is_empty());
+        // a page up from wip: v1-fix, made on f2
+        ctrl(&mut app, 'b');
         press(&mut app, KeyCode::Enter);
-        assert_eq!(selected(&app), "c2");
+        assert_eq!(selected(&app), "f2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn left_right_scroll_the_branch_picker_sideways() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        // Tags longer than the picker's 76 columns of text
+        let long = "release-candidate-with-a-name-much-longer-than-the-picker-is-wide-";
+        let (dir, mut app) = many_refs_app("app-picker-sideways", 3, long);
+        let mut term = Terminal::new(TestBackend::new(125, 30)).unwrap();
+        // main and the three tags
+        press(&mut app, KeyCode::Char('b'));
+        type_text(&mut app, "a");
+        draw(&mut app, &mut term);
+        // <tag: name>, two spaces and a short hash, less the 76 columns shown
+        assert_eq!(app.picker_hmax, (long.len() + 2 + 7) + 2 + 8 - 76);
+        // → scrolls the rows (not the ▶) by four columns, and the cursor stays put
+        press(&mut app, KeyCode::Right);
+        let screen = draw(&mut app, &mut term).join("\n");
+        assert_eq!(app.picker_hscroll, HSTEP);
+        assert!(screen.contains("▶ D → main]"), "{screen}");
+        assert!(screen.contains(" ← col 5 "), "{screen}");
+        assert_eq!(app.editor.cursor(), 1);
+        // as far as the longest row needs, and back with ← (or the wheel sideways)
+        for _ in 0..40 {
+            press(&mut app, KeyCode::Right);
+        }
+        assert_eq!(app.picker_hscroll, app.picker_hmax);
+        let screen = draw(&mut app, &mut term).join("\n");
+        assert!(screen.contains("-01>  "), "{screen}");
+        for _ in 0..40 {
+            press(&mut app, KeyCode::Left);
+        }
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollRight,
+            column: 50,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.picker_hscroll, HSTEP);
+        press(&mut app, KeyCode::Left);
+        let screen = draw(&mut app, &mut term).join("\n");
+        assert!(screen.contains("▶ [HEAD → main]") && !screen.contains("← col"));
+        // A picker opened again starts at the left
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('b'));
+        assert_eq!(app.picker_hscroll, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

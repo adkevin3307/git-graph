@@ -244,10 +244,10 @@ scroll the commit details and the diff.
 
 | Key | Action |
 |---|---|
-| `←`/`→`, `home`/`end`, `ctrl-a`/`ctrl-e` | Move the cursor |
+| `←`/`→`, `home`/`end`, `ctrl-a`/`ctrl-e` | Move the cursor (in the branch picker `←`/`→` scroll its list sideways instead) |
 | `ctrl-u` / `ctrl-w` | Delete to start / previous word |
 | `↑`/`↓` | History (branch picker: select) |
-| `PgUp`/`PgDn` | Branch picker: a page up / down |
+| `PgUp`/`PgDn`, `ctrl-b`/`ctrl-f` | Branch picker: a page up / down |
 | `enter` | Submit |
 | `esc`, `ctrl-c` | Cancel (`backspace` on an empty box too) |
 
@@ -255,7 +255,7 @@ scroll the commit details and the diff.
 
 | Key | Action |
 |---|---|
-| wheel | Scroll (`ctrl`: faster) |
+| wheel | Scroll (`ctrl`: faster); in the branch picker, select |
 | click | Select a commit or pane, or open a file |
 | drag | Select text; copied on release (OSC 52) |
 | shift + drag | The terminal's own selection |

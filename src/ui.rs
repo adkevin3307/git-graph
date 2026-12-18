@@ -101,7 +101,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_help(f, app, scroll);
     }
     match &app.mode {
-        Mode::Branches { selected } => app.picker_page = draw_branches(f, app, *selected),
+        Mode::Branches { selected } => {
+            (app.picker_page, app.picker_hmax) = draw_branches(f, app, *selected)
+        }
         Mode::Search => draw_search(f, app),
         Mode::Filter => draw_filter(f, app),
         Mode::Goto => draw_goto(f, app),
@@ -896,10 +898,13 @@ fn draw_help(f: &mut Frame, app: &mut App, scroll: u16) {
             "hide its search highlights, leave zen, back to the files",
         ),
         ("Input box", ""),
-        ("←/→ home/end ctrl-a/e", "move the cursor"),
+        (
+            "←/→ home/end ctrl-a/e",
+            "move the cursor (branch picker: ←/→ scroll)",
+        ),
         ("ctrl-u / ctrl-w", "delete to start / previous word"),
         ("↑/↓", "history (branch picker: select)"),
-        ("PgUp/PgDn", "branch picker: a page up / down"),
+        ("PgUp/PgDn, ctrl-b/f", "branch picker: a page up / down"),
         ("enter", "submit"),
         ("esc, ctrl-c", "cancel"),
         ("Mouse", ""),
@@ -1004,8 +1009,8 @@ fn draw_scroll(
 }
 
 /// Branch, tag & stash picker: the shared input box with the list below it.
-/// Returns how many rows its list shows.
-fn draw_branches(f: &mut Frame, app: &App, selected: usize) -> usize {
+/// Returns how many rows its list shows, and how far it can scroll sideways.
+fn draw_branches(f: &mut Frame, app: &App, selected: usize) -> (usize, usize) {
     let filter = app.editor.text();
     let idx = branch_matches(&app.snap, filter);
     let info = Span::styled(
@@ -1019,15 +1024,21 @@ fn draw_branches(f: &mut Frame, app: &App, selected: usize) -> usize {
         "\u{e725}",
         &app.editor,
         Some(info),
-        &[("↑/↓", "select"), ("enter", "jump"), ("esc", "cancel")],
+        &[
+            ("↑/↓", "select"),
+            ("←/→", "scroll"),
+            ("PgUp/PgDn", "page"),
+            ("enter", "jump"),
+            ("esc", "cancel"),
+        ],
     );
-    let Some(input) = input else { return 0 };
+    let Some(input) = input else { return (0, 0) };
     let full = f.area();
     let height = (idx.len() as u16 + 2)
         .clamp(3, PICKER_ROWS + 2)
         .min(full.bottom().saturating_sub(input.bottom()));
     if height < 3 {
-        return 0;
+        return (0, 0);
     }
     let area = Rect {
         y: input.bottom(),
@@ -1037,7 +1048,7 @@ fn draw_branches(f: &mut Frame, app: &App, selected: usize) -> usize {
     let search = Matcher::new(filter, false);
     // Colors from the whole history: the file filter may hide a ref's commit
     let full = app.full();
-    let items: Vec<ListItem> = idx
+    let lines: Vec<Line> = idx
         .iter()
         .map(|&i| {
             let b = &app.snap.branches[i];
@@ -1056,23 +1067,69 @@ fn draw_branches(f: &mut Frame, app: &App, selected: usize) -> usize {
                 format!("  {}", &b.target.to_string()[..8]),
                 Style::new().fg(DIM),
             ));
-            ListItem::new(Line::from(spans))
+            Line::from(spans)
         })
         .collect();
+    // Sideways (←/→) as far as the longest row needs, inside the borders and the ▶
+    let shown = (area.width as usize).saturating_sub(4);
+    let hmax = lines
+        .iter()
+        .map(|l| l.width())
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(shown);
+    let hscroll = app.picker_hscroll.min(hmax);
+    let items: Vec<ListItem> = lines
+        .into_iter()
+        .map(|l| ListItem::new(skip_columns(l, hscroll)))
+        .collect();
+    let mut block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(DIM));
+    if hscroll > 0 {
+        block = block.title(
+            Line::styled(format!(" ← col {} ", hscroll + 1), Style::new().fg(DIM)).right_aligned(),
+        );
+    }
     let list = List::new(items)
-        .block(
-            Block::new()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::new().fg(DIM)),
-        )
+        .block(block)
         .highlight_style(Style::new().bg(SELECTED_BG))
         .highlight_symbol("▶ ");
     let mut state =
         ListState::default().with_selected(if idx.is_empty() { None } else { Some(selected) });
     clear_popup(f, area);
     f.render_stateful_widget(list, area, &mut state);
-    height as usize - 2
+    (height as usize - 2, hmax)
+}
+
+/// `line` without its first `cols` columns, scrolled sideways; a double-width character
+/// cut in half leaves a space.
+fn skip_columns(line: Line<'static>, cols: usize) -> Line<'static> {
+    let mut left = cols;
+    let spans: Vec<Span<'static>> = line
+        .spans
+        .into_iter()
+        .map(|span| {
+            if left == 0 {
+                return span;
+            }
+            let mut text = String::new();
+            for g in span.content.graphemes(true) {
+                let w = g.width();
+                if left == 0 {
+                    text.push_str(g);
+                } else if w > left {
+                    text.push_str(&" ".repeat(w - left));
+                    left = 0;
+                } else {
+                    left -= w;
+                }
+            }
+            Span::styled(text, span.style)
+        })
+        .collect();
+    Line::from(spans)
 }
 
 /// The search box, the same as in track and monitor.
