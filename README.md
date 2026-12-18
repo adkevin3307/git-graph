@@ -62,7 +62,8 @@ graph that you can browse, search and diff from the keyboard.
   [Whole files](#whole-files).
 - **Search** what the focused pane shows, in a small input box: the commits
   by whole message (subject and body), author, email, hash and branch/tag
-  names, or the commit's details, its files, the diff or the whole file.
+  names (tags show as `<tag: v1.0>`, and `tag:` finds them), or the commit's
+  details, its files, the diff or the whole file.
   Regex with smart case, matches highlighted and the first one shown while
   you type, `n`/`N` to step through them and `esc` to hide the highlights.
   See [Search](#search).

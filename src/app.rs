@@ -12,7 +12,9 @@ use crate::filter::PathIndex;
 use crate::highlight::{self, SourceLine};
 use crate::input::{LineEditor, push_history};
 use crate::matcher::Matcher;
-use crate::repo::{self, CommitDetail, DiffLine, FileAt, FileContent, LoadOptions, Mark, Snapshot};
+use crate::repo::{
+    self, CommitDetail, DiffLine, FileAt, FileContent, LoadOptions, Mark, RefKind, Snapshot,
+};
 use crate::selection::{Pane, PaneLayout, Selection};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2092,7 +2094,7 @@ pub fn file_row_text(fc: &repo::FileChange) -> String {
 }
 
 /// Commits whose message, author, email, hash or ref names match the search,
-/// in graph order.
+/// in graph order. A tag also matches as its label reads, `tag: v1.0`.
 pub fn find_matches(snap: &Snapshot, search: &Matcher) -> Vec<usize> {
     snap.commits
         .iter()
@@ -2103,10 +2105,13 @@ pub fn find_matches(snap: &Snapshot, search: &Matcher) -> Vec<usize> {
                 || search.is_match(&c.author)
                 || search.is_match(&c.email)
                 || search.is_match(&c.id.to_string())
-                || snap
-                    .refs
-                    .get(&c.id)
-                    .is_some_and(|ls| ls.iter().any(|l| search.is_match(&l.name)))
+                || snap.refs.get(&c.id).is_some_and(|ls| {
+                    ls.iter().any(|l| {
+                        search.is_match(&l.name)
+                            || (l.kind == RefKind::Tag
+                                && search.is_match(&format!("tag: {}", l.name)))
+                    })
+                })
         })
         .map(|(i, _)| i)
         .collect()
@@ -2136,10 +2141,15 @@ fn inside(r: Rect, x: u16, y: u16, border: u16) -> bool {
 mod tests {
     use super::*;
     use crate::repo::testing::{commit, flow_repo, scratch_dir, with_branches};
-    use crate::repo::{BranchEntry, RefKind, RefLabel};
+    use crate::repo::{BranchEntry, RefLabel};
 
     fn app(name: &str) -> (std::path::PathBuf, App) {
         let (dir, repo) = flow_repo(name);
+        (dir, open_app(repo))
+    }
+
+    /// The app on `repo`, with every branch and tag and no stashes.
+    fn open_app(repo: Repository) -> App {
         let opts = LoadOptions {
             all: true,
             limit: 1000,
@@ -2147,7 +2157,22 @@ mod tests {
             compact: true,
             stash: false,
         };
-        (dir, App::new(repo, opts).unwrap())
+        App::new(repo, opts).unwrap()
+    }
+
+    /// `flow_repo` with two tags, `v1.0` (lightweight) on c2 and `v2.0` (annotated) on c4,
+    /// and a branch `v1-fix` on f2, whose name `v1` matches too.
+    fn tagged_app(name: &str) -> (std::path::PathBuf, App) {
+        let (dir, repo) = flow_repo(name);
+        let at = |spec: &str| repo.revparse_single(spec).unwrap();
+        repo.tag_lightweight("v1.0", &at("main~3"), false).unwrap();
+        let sig = git2::Signature::new("t", "t@example.com", &git2::Time::new(600, 0)).unwrap();
+        repo.tag("v2.0", &at("main"), &sig, "Version 2.0", false)
+            .unwrap();
+        let f2 = at("main~1^2").peel_to_commit().unwrap();
+        repo.branch("v1-fix", &f2, false).unwrap();
+        drop(f2);
+        (dir, open_app(repo))
     }
 
     fn press(app: &mut App, code: KeyCode) {
@@ -2278,6 +2303,32 @@ mod tests {
         // Smart case, and an invalid regex is matched literally
         assert_eq!(names("MAIN"), Vec::<&str>::new());
         assert_eq!(names("c++"), ["feature/c++"]);
+    }
+
+    #[test]
+    fn tags_read_tag_and_the_search_finds_them_by_it() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (dir, mut app) = tagged_app("app-tag-labels");
+        let mut term = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        let screen = draw(&mut app, &mut term).join("\n");
+        // In the commits, and in the details of the commit selected (c4, HEAD)
+        assert!(screen.contains(" <tag: v1.0> c2 "), "{screen}");
+        assert!(
+            screen.contains("refs      [HEAD → main] <tag: v2.0> "),
+            "{screen}"
+        );
+        // The search finds them as their labels read, the lightweight and the annotated one
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "^tag: v");
+        press(&mut app, KeyCode::Enter);
+        let found: Vec<&str> = app
+            .matches
+            .iter()
+            .map(|&i| app.snap.commits[i].summary.as_str())
+            .collect();
+        assert_eq!(found, ["c4", "c2"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A repository whose HEAD commit changes line 30 of a 60-line file and removes its

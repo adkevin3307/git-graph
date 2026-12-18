@@ -360,7 +360,7 @@ fn ref_style(name: &str, kind: RefKind, lane_color: usize) -> (String, Style) {
                 .fg(color(lane_color))
                 .add_modifier(Modifier::ITALIC),
         ),
-        RefKind::Tag => (format!("<{name}>"), Style::new().fg(TAG)),
+        RefKind::Tag => (format!("<tag: {name}>"), Style::new().fg(TAG)),
         RefKind::Stash => (format!("[{name}]"), Style::new().fg(color(lane_color))),
     }
 }
@@ -1600,10 +1600,11 @@ mod tests {
             ]
         );
         // Anchored to the name, not to the label around it
+        let (tag, _) = ref_style("v1.0", RefKind::Tag, 0);
         assert_eq!(
-            spans("<v1.0>", "v1.0", "^v1"),
+            spans(&tag, "v1.0", "^v1"),
             [
-                ("<".to_string(), false),
+                ("<tag: ".to_string(), false),
                 ("v1".to_string(), true),
                 (".0>".to_string(), false),
             ]
